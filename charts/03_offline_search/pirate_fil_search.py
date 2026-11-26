@@ -6,7 +6,8 @@ It does not go through int4 or ASDF: each chunk of nt_in samples is normalized p
 GpuDedisperser. The S/N weights are computed with unit variance per channel.
 
 Output: .npy with columns (dm, t_top_s, snr, width_samples), with t_top_s = arrival at the
-highest frequency of the .fil (channel centre; 501.6 MHz in CHARTS).
+highest frequency of the .fil (channel centre: 501.445 MHz in the real CHARTS grid, 501.745 MHz in the old
+simulated group 3, whose manifests give t_top at 501.6 MHz; see 09_evaluation).
 
 Usage (pirate conda environment):
     python pirate_fil_search.py FILE.fil OUTPUT.npy [--config 06_configs/charts_search.yml]

@@ -85,22 +85,27 @@ All commands are run from the `charts/` folder.
 conda activate /path/to/pirate/environment         # or export CHARTS_PIRATE_ENV=/path/to/pirate/environment
 export CHARTS_SET_DIR=/path/to/group3              # simulator .fil files (A_snr_fijo, B_amplitud_fija, negativos, parcial)
 
+# The configs come in two flavours: 06_configs/test_128b.yml is the real CHARTS system (V1: 128 beams, 1.0667 ms
+# samples, 0.3 MHz channels; charts/constants.py) and needs data simulated on that grid. The existing group 3 was
+# simulated on the old approximate grid (1 ms, 300.0-501.6 MHz) and goes with 06_configs/legacy_1ms/test_64b.yml,
+# as below. The emitter refuses data that do not match the config.
+
 # everything on this machine: server + emitter + evaluation (80 files)
-python 08_server/launcher.py local --config 06_configs/test_64b.yml --out results/short --limit 20 --processes 16
+python 08_server/launcher.py local --config 06_configs/legacy_1ms/test_64b.yml --out results/short --limit 20 --processes 16
 
 # with the site RFI and mask m1
-python 08_server/launcher.py local --config 06_configs/test_64b.yml --out results/short_rfi --limit 20 \
+python 08_server/launcher.py local --config 06_configs/legacy_1ms/test_64b.yml --out results/short_rfi --limit 20 \
     --rfi --mask 05_site_rfi/mask_m1.npy
 
 # on two machines: on the search machine (with network.receivers = IP of this machine in the YAML) ...
-python 08_server/launcher.py server --config 06_configs/test_64b.yml --out results/remote
+python 08_server/launcher.py server --config 06_configs/legacy_1ms/test_64b.yml --out results/remote
 # ... and on the one producing the data (only needs numpy and PyYAML)
-python 07_emitter/emitter.py --config 06_configs/test_64b.yml --out results/remote --receivers 10.0.0.2:5000
+python 07_emitter/emitter.py --config 06_configs/legacy_1ms/test_64b.yml --out results/remote --receivers 10.0.0.2:5000
 # afterwards, on the search machine
 python 09_evaluation/evaluate_test_64b.py results/remote
 ```
 
-Everything is configured in **one file** (`06_configs/test_64b.yml`): beams, channels, band, network (receivers,
+Everything is configured in **one file** (`06_configs/test_128b.yml` or `legacy_1ms/test_64b.yml`): beams, channels, band, network (receivers,
 connections), server memory, dedispersion and grouper parameters, alert rule, and emitter options. The emitter's
 command-line options (`python 07_emitter/emitter.py --help`) override the YAML.
 

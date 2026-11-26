@@ -2,6 +2,14 @@
 """
 Group 3: comparison set at 21 504 channels (agreed with the CHARTS team 2026-10-05/08).
 
+Two grids (--grid):
+  real    (default, 2026-11-25) the real CHARTS system, charts/constants.py: 672 coarse channels of 0.3 MHz centred
+          300.0-501.3 MHz, each split in 32 (9.375 kHz, edges 299.85-501.45 MHz); samples of 320 × 10/3 µs =
+          1.0667 ms; noise of deployment V1 (64 antennas, 1 polarization); DM constant of charts-constants;
+          t_top = arrival at the highest channel (501.4453 MHz); set B scaled so that its median expected S/N is
+          --b-median-snr (10, the original design of B). Output folder outputs_comparacion_21504/.
+  legacy  the grid of the first group 3 (2026-10-09), byte-identical: what the rest of this docstring describes.
+
 The SAME draws as group 2 (outputs_comparacion/, 07_generate_comparison_set.py, read from its
 parametros_sorteados.csv, or from group2_drawn_parameters.csv), with the same physics (model() of 07_:
 smearing within the channel, spectrum normalized to the brightest channel, energy-conserving
@@ -36,9 +44,15 @@ import time
 from multiprocessing import Pool
 from pathlib import Path
 
+import sys
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import constants as K  # noqa: E402
+GRID = "legacy" if "--grid=legacy" in sys.argv or ("--grid" in sys.argv and
+                                                     sys.argv[sys.argv.index("--grid") + 1] == "legacy") else "real"
 _spec = importlib.util.spec_from_file_location("gen07", HERE / "07_generate_comparison_set.py")
 G = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(G)
@@ -53,15 +67,25 @@ S0_B_JY = 616.8725247769761                     # group-2 config.json
 SNR_A, SNR_PARTIAL = 8.0, 15.0
 T_TOP_ARRIVAL = (3.0, 5.0)
 MARGIN_S = 1.0
-F_REF_TOP = 501.6                               # t_top = arrival at 501.6 MHz
 BLOCK = 4096                                    # samples per writing block
-
-# ---- Fine grid: 672 channels x 32 ----
 N_SUB = 32
-COARSE = np.linspace(300.0, 501.6, 672)
-DNU_COARSE = (501.6 - 300.0) / 671
-DNU = DNU_COARSE / N_SUB
-FREQS = (COARSE[:, None] + (np.arange(N_SUB) - (N_SUB - 1) / 2) * DNU).ravel()   # ascending
+if GRID == "legacy":
+    # ---- old fine grid: 672 centres spread over 300.0-501.6 MHz, x 32; 1 ms; SEFD of 256 antennas ----
+    F_REF_TOP = 501.6                           # t_top = arrival at 501.6 MHz
+    COARSE = np.linspace(300.0, 501.6, 672)
+    DNU_COARSE = (501.6 - 300.0) / 671
+    DNU = DNU_COARSE / N_SUB
+    FREQS = (COARSE[:, None] + (np.arange(N_SUB) - (N_SUB - 1) / 2) * DNU).ravel()   # ascending
+else:
+    # ---- real CHARTS grid (charts/constants.py) ----
+    FREQS = K.FINE_CENTRES_MHZ.copy()           # ascending, 299.8547 ... 501.4453 MHz
+    DNU = K.FINE_WIDTH_MHZ
+    F_REF_TOP = K.F_TOP_MHZ                     # t_top = arrival at the highest channel
+    G.TSAMP = K.FRB_TSAMP_S                     # 1.0667 ms
+    G.SEFD_JY = G.charts_sefd.charts_sefd(K.N_ANTENNAS_V1)
+    G.N_POL = K.N_POL_V1
+    G.DM_CONST_SECONDS = K.K_DM
+    G.FREQ_LO, G.FREQ_HI = float(FREQS[0]), float(FREQS[-1])     # sweep between the extreme channels
 G.FREQS = FREQS
 G.NUM_FREQ = FREQS.size
 G.RES_FREQ_MHZ = DNU
@@ -79,7 +103,9 @@ def length_samples(dm, idx, t_top, p):
     tau_lo = p["scat_ref_s"] * (FREQS[0] / G.REF_FREQ) ** G.SCATTERING_INDEX
     tail = 6 * p["width_s"] + min(10 * tau_lo, 200.0) + float(G.smear_s(dm, idx, FREQS[0])) / 2
     end = t_top + G.sweep_s(dm, idx) + tail + MARGIN_S
-    return int(math.ceil(end)) * 1000
+    if GRID == "legacy":
+        return int(math.ceil(end)) * 1000
+    return int(math.ceil(math.ceil(end) / TSAMP))      # whole seconds, in 1.0667 ms samples
 
 
 def arrival_time(pid):
@@ -120,9 +146,17 @@ def base(p, idx, t_top, nsamp, dm=None):
     return channels, t_c
 
 
+def snr_per_jy(p):
+    """Expected S/N of draw p per Jy of amplitude (optimal boxcar), on the current grid."""
+    t_top = arrival_time(p["id"])
+    nsamp = length_samples(p["dm"], G.DM_INDEX, t_top, p)
+    channels, t_c = base(p, G.DM_INDEX, t_top, nsamp)
+    return G.optimal_boxcar_snr(G.dedispersed_series(channels, t_c, t_c[-1]))[0]
+
+
 def task_main(args):
     """A_i, B_i and NEG_i (they share draw, arrival and length)."""
-    p, out, sets = args
+    p, out, sets, s0_b = args
     t_top = arrival_time(p["id"])
     nsamp = length_samples(p["dm"], G.DM_INDEX, t_top, p)
     channels, t_c = base(p, G.DM_INDEX, t_top, nsamp)
@@ -130,7 +164,7 @@ def task_main(args):
     scale_a = SNR_A / snr_u
     common = {**p, "t_top_s": t_top, "nsamp": nsamp, "largo_s": nsamp * TSAMP, "snr_por_jy": snr_u}
     rows = []
-    for set_, scale, folder in (("A", scale_a, "A_snr_fijo"), ("B", S0_B_JY, "B_amplitud_fija")):
+    for set_, scale, folder in (("A", scale_a, "A_snr_fijo"), ("B", s0_b, "B_amplitud_fija")):
         if set_ not in sets:
             continue
         name = f"{set_}_{p['id']}"
@@ -155,7 +189,7 @@ def task_main(args):
 
 
 def task_partial(args):
-    p, out, _ = args
+    p, out, _, _ = args
     nsamp = length_samples(p["dm"], G.DM_INDEX, T_TOP_ARRIVAL[1], p)
     G.NSAMP = nsamp
     t_top_mod = G.place_cut(p)                            # arrival at the highest channel of the fine grid
@@ -210,6 +244,9 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="first N draws of each kind (test)")
     ap.add_argument("--workers", type=int, default=24)
     ap.add_argument("--sets", default="A,B,NEG,P")
+    ap.add_argument("--grid", choices=["real", "legacy"], default="real", help="see the module docstring")
+    ap.add_argument("--b-median-snr", type=float, default=10.0,
+                    help="real grid: amplitude of set B such that its median expected S/N is this (over all draws)")
     a = ap.parse_args()
     sets = set(a.sets.split(","))
     out = a.out.resolve()
@@ -224,13 +261,24 @@ def main():
                 done[r[k_key]] = r[k_rows]
 
     main_draws, partials = read_draws()
+    s0_b, s0_file = S0_B_JY, out / "s0_b.json"
+    if GRID == "real" and "B" in sets:
+        if s0_file.exists():                              # resumed run: keep the amplitude of the first pass
+            s0_b = json.loads(s0_file.read_text())["S0_B_jy"]
+        else:                                             # over ALL draws, also with --limit
+            with Pool(a.workers) as pool:
+                spj = np.array(pool.map(snr_per_jy, main_draws, chunksize=4))
+            s0_b = float(a.b_median_snr / np.median(spj))
+            s0_file.write_text(json.dumps({"S0_B_jy": s0_b, "median_snr_per_jy": float(np.median(spj)),
+                                           "b_median_snr": a.b_median_snr}))
+        print(f"set B: S0 = {s0_b:.1f} Jy (median expected S/N {a.b_median_snr:g})", flush=True)
     if a.limit:
         main_draws, partials = main_draws[:a.limit], partials[:a.limit]
     tasks = []
     if sets & {"A", "B", "NEG"}:
-        tasks += [(task_main, (p, out, sets)) for p in main_draws if f"main:{p['id']}" not in done]
+        tasks += [(task_main, (p, out, sets, s0_b)) for p in main_draws if f"main:{p['id']}" not in done]
     if "P" in sets:
-        tasks += [(task_partial, (p, out, sets)) for p in partials if f"p:{p['id']}" not in done]
+        tasks += [(task_partial, (p, out, sets, s0_b)) for p in partials if f"p:{p['id']}" not in done]
     print(f"Grid: {FREQS.size} channels, {FREQS[0]:.4f}-{FREQS[-1]:.4f} MHz, dnu={DNU * 1e3:.4f} kHz, "
           f"sigma={SIGMA:.2f} Jy | pending tasks {len(tasks)} ({len(done)} done) | {a.workers} workers",
           flush=True)
@@ -261,9 +309,10 @@ def main():
         "seed": SEED, "num_freq": int(FREQS.size), "freq_min_mhz": float(FREQS[0]), "freq_max_mhz": float(FREQS[-1]),
         "dnu_khz": DNU * 1e3, "sigma_canal_jy": float(SIGMA), "sefd_jy": G.SEFD_JY, "tsamp_s": TSAMP, "nbits": 8,
         "piso_niveles": G.FLOOR_LEVEL, "niveles_por_sigma": G.LEVELS_PER_SIGMA, "snr_a": SNR_A,
-        "S0_B_jy": S0_B_JY, "snr_parcial": SNR_PARTIAL, "t_top_llegada_s": T_TOP_ARRIVAL, "margen_s": MARGIN_S,
+        "S0_B_jy": s0_b, "snr_parcial": SNR_PARTIAL, "t_top_llegada_s": T_TOP_ARRIVAL, "margen_s": MARGIN_S,
         "t_top_referencia_mhz": F_REF_TOP, "largo": "variable: ceil(t_top + sweep + pulse tail + 1 s)",
-        "smearing_intracanal": True, "rfi": False, "limite": a.limit,
+        "smearing_intracanal": True, "rfi": False, "limite": a.limit, "grid": GRID,
+        "n_antennas": K.N_ANTENNAS_V1 if GRID == "real" else 256, "n_pol": G.N_POL, "dm_const": G.DM_CONST_SECONDS,
     }, indent=2))
     print(f"✓ {sum(len(v) for v in manifests.values())} files in {out} ({(time.time() - t0) / 60:.1f} min)")
 

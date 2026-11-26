@@ -26,6 +26,20 @@ def header_length(path):
     return raw.index(b"HEADER_END") + len(b"HEADER_END")
 
 
+def read_header(path):
+    """tsamp (s), fch1 and foff (MHz), nchans of a SIGPROC .fil."""
+    import struct
+    with open(path, "rb") as f:
+        raw = f.read(8192)
+    out = {}
+    for key, fmt in (("tsamp", "d"), ("fch1", "d"), ("foff", "d"), ("nchans", "i")):
+        k = raw.find(struct.pack("i", len(key)) + key.encode())
+        if k >= 0:
+            j = k + 4 + len(key)
+            out[key] = struct.unpack(fmt, raw[j:j + struct.calcsize(fmt)])[0]
+    return out
+
+
 def build_streams(set_dir, sets, nbeams, prepad, tail, seed, limit=None, T=2048):
     """Distributes the files of the sets over nbeams streams. Returns (segments per beam, assignment, total samples)."""
     rows = []

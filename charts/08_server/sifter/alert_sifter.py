@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Alert sifter: last stage of the chain (replaces pirate's toy_sifter).
 
-It is a gRPC server with pirate's FrbSifter service (`frb_sifter.proto`): once per 2.048 s block, the grouper
+It is a gRPC server with pirate's FrbSifter service (`frb_sifter.proto`): once per block (2048 samples: 2.18 s in the real system), the grouper
 sends it the events of all beams. It does two things:
 
   1. Logs all events to standard output in the same format as the toy_sifter (the launcher saves it to
@@ -14,14 +14,14 @@ Alert rule (all configurable):
   - S/N >= --threshold (7.6 by default: ~10 false alarms per hour for the 64-beam system, with the site RFI
     and mask m1; see docs/RESULTS_64beams.md)
   - --dm-min <= DM <= --dm-max (terrestrial RFI has DM ~ 0)
-  - RFI veto: if more than --max-beams beams have events with the same arrival (± --window-s, at 501.6 MHz),
+  - RFI veto: if more than --max-beams beams have events with the same arrival (± --window-s, at --f-top-mhz),
     it is discarded (a sky signal falls in one or a few neighbouring beams; RFI enters all of them)
   - events with the same arrival (± --window-s) in consecutive blocks and in coincident beams form a group; the
     group is emitted when --wait-blocks blocks pass without its S/N improving, with its best event (a bright
     pulse appears earlier, with lower S/N, at lower DMs). If it later improves by > 20 %, an "update" is emitted
 
 Times: the UTC time comes from the X-engine's unix_ns_at_seq_0 (sent by the emitter). `utc_arrival` is the arrival
-at 501.6 MHz; `latency_s` is the time from when the pulse finished arriving (bottom edge of the band) until the
+at --f-top-mhz; `latency_s` is the time from when the pulse finished arriving (bottom edge of the band) until the
 alert was emitted.
 
 Needs pirate's environment (grpc and pirate_frb). Usage:
@@ -43,18 +43,19 @@ import grpc
 import yaml
 from pirate_frb.rpc.grpc import frb_sifter_pb2, frb_sifter_pb2_grpc
 
-F_TOP_MHZ = 501.6
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import constants  # noqa: E402
 
 
-def delay_edge_to_top(dd_yaml):
-    """Seconds per unit DM between the bottom edge of the band (where pirate timestamps the event) and 501.6 MHz."""
+def delay_edge_to_top(dd_yaml, f_top_mhz):
+    """Seconds per unit DM between the bottom edge of the band (where pirate timestamps the event) and f_top_mhz."""
     import pirate_frb as pf
     with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
         f.write(dd_yaml)
     cfg = pf.DedispersionConfig.from_yaml(f.name)
     Path(f.name).unlink()
     f_lo, f_hi = cfg.zone_freq_edges[0], cfg.zone_freq_edges[-1]
-    return (1e-3 / cfg.dm_per_unit_delay()) * (f_lo ** -2 - F_TOP_MHZ ** -2) / (f_lo ** -2 - f_hi ** -2)
+    return (cfg.time_sample_ms * 1e-3 / cfg.dm_per_unit_delay()) * (f_lo ** -2 - f_top_mhz ** -2) / (f_lo ** -2 - f_hi ** -2)
 
 
 def utc(ns):
@@ -77,7 +78,7 @@ def run_action(command, alert):
 
 
 class Group:
-    """Events with the same arrival at 501.6 MHz (± window) in one beam or in coincident beams."""
+    """Events with the same arrival at the reference frequency (± window) in one beam or in coincident beams."""
 
     def __init__(self, ev, t, beams, block):
         self.best, self.t, self.beams, self.best_block = ev, t, set(beams), block
@@ -91,7 +92,7 @@ class AlertSifter(frb_sifter_pb2_grpc.FrbSifterServicer):
     def __init__(self, a):
         self.a = a
         self.lock = threading.Lock()
-        self.k_top, self.unix0, self.dt_ns = 0.0, 0, 5000
+        self.k_top, self.unix0, self.dt_ns = 0.0, 0, constants.DT_NS_PER_SEQ
         self.groups = []
         self.n_alerts = self.n_vetoed = 0
         a.out.mkdir(parents=True, exist_ok=True)
@@ -104,10 +105,10 @@ class AlertSifter(frb_sifter_pb2_grpc.FrbSifterServicer):
             context.abort(grpc.StatusCode.FAILED_PRECONDITION, msg)
         with self.lock:
             if request.pirate_yaml:
-                self.k_top = delay_edge_to_top(request.pirate_yaml)
+                self.k_top = delay_edge_to_top(request.pirate_yaml, self.a.f_top_mhz)
             x = yaml.safe_load(request.xengine_yaml) if request.xengine_yaml else {}
             self.unix0 = int(x.get("unix_ns_at_seq_0", 0))
-            self.dt_ns = int(x.get("dt_ns_per_seq", 5000))
+            self.dt_ns = int(x.get("dt_ns_per_seq", constants.DT_NS_PER_SEQ))
         say(f"CheckConfiguration(search_ip_addr={request.search_ip_addr!r}) unix_ns_at_seq_0={self.unix0} "
             f"dt_ns_per_seq={self.dt_ns} delay_to_top={self.k_top:.5f} s/DM")
         return frb_sifter_pb2.ConfigReply(ok=True)
@@ -133,7 +134,7 @@ class AlertSifter(frb_sifter_pb2_grpc.FrbSifterServicer):
         its S/N improving, and the alert carries the best event."""
         a = self.a
         s_seq = self.dt_ns * 1e-9
-        t_top = [ev.fpga_timestamp * s_seq - ev.dm * self.k_top for ev in events]     # s since seq 0, at 501.6 MHz
+        t_top = [ev.fpga_timestamp * s_seq - ev.dm * self.k_top for ev in events]     # s since seq 0, at --f-top-mhz
         cand = sorted((i for i, ev in enumerate(events)
                        if ev.snr >= a.threshold and ev.dm >= a.dm_min and (a.dm_max is None or ev.dm <= a.dm_max)),
                       key=lambda i: -events[i].snr)
@@ -183,7 +184,7 @@ class AlertSifter(frb_sifter_pb2_grpc.FrbSifterServicer):
             g.emitted = (f"CHARTS-{datetime.fromtimestamp(ns_top / 1e9, tz=timezone.utc):%Y%m%dT%H%M%S.%f}"[:-3]
                          + f"-b{ev.beam_id}")
         g.emitted_snr = float(ev.snr)
-        al = {"id": g.emitted, "type": kind, "utc_arrival": utc(ns_top), "f_ref_mhz": F_TOP_MHZ, "beam": int(ev.beam_id),
+        al = {"id": g.emitted, "type": kind, "utc_arrival": utc(ns_top), "f_ref_mhz": self.a.f_top_mhz, "beam": int(ev.beam_id),
               "dm": round(float(ev.dm), 2), "snr": round(float(ev.snr), 2), "width_ms": float(ev.width_ms),
               "subband_mhz": [round(ev.subband_freq_lo_MHz, 2), round(ev.subband_freq_hi_MHz, 2)],
               "coincident_beams": sorted(int(b) for b in g.beams), "events_in_group": g.n,
@@ -205,6 +206,8 @@ def main():
     ap.add_argument("address", help="ip:port to listen on (the grouper connects here)")
     ap.add_argument("--out", type=Path, required=True, help="folder where alerts.jsonl is written")
     ap.add_argument("--threshold", type=float, default=7.6, help="minimum S/N of an alert")
+    ap.add_argument("--f-top-mhz", type=float, default=constants.F_TOP_MHZ,
+                    help="reference frequency of the arrival times (default: highest channel; 501.6 for the old sets)")
     ap.add_argument("--dm-min", type=float, default=20.0)
     ap.add_argument("--dm-max", type=float, default=None)
     ap.add_argument("--max-beams", type=int, default=8, help="more beams than this with the same arrival = RFI")

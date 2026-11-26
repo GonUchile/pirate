@@ -6,7 +6,7 @@ Period: 2026-10-08 to 2026-11-05. Machine: RTX 4090 (24 GB), Xeon w5-3435X (16 c
 
 - Data: group 3, 4000 .fil files of 21 504 channels (9.389 kHz, 300–502 MHz), 1 ms, 8 bits (floor 32, σ = 4 counts), without RFI of their own. Sets of 1000: A (expected S/N 8), B (617 Jy), negatives (dispersion index ≠ −2) and partial.
 - Distributed over 64 streams (one per beam), with 10 s of noise before and 60 s after; 3510 s of stream per beam.
-- pirate: rank 15, one tree, DM ≤ 1105, boxcar ≤ 32 ms (`06_configs/charts_64b_dm1000.yml`), server `06_configs/server_64b.yml`.
+- pirate: rank 15, one tree, DM ≤ 1105, boxcar ≤ 32 ms (`06_configs/legacy_1ms/charts_64b_dm1000.yml`), server `06_configs/server_64b.yml`; old grid: 1.000 ms samples, 300.0–501.6 MHz.
 - Hit: DM ±10 % and time ±max(50 ms, boxcar). False alarms (FA): events outside the signal windows, per beam·hour of signal-free time. FP in negatives: non-FRB with any event within ±100 ms. Metrics with DM ≤ 1000.
 
 ## 2. Reference without RFI with the toy grouper (2026-10-10)

@@ -8,9 +8,10 @@ Subcommands:
   local     Both on this machine, one after the other, and evaluates the run at the end.
 
 Usage:
-  python 08_server/launcher.py local   --config 06_configs/test_64b.yml --out results/short --limit 20
-  python 08_server/launcher.py server  --config 06_configs/test_64b.yml --out results/remote
-  python 08_server/launcher.py emitter --config 06_configs/test_64b.yml --out results/remote --receivers 10.0.0.2:5000
+  python 08_server/launcher.py local   --config 06_configs/test_128b.yml --out results/short --limit 20
+  python 08_server/launcher.py server  --config 06_configs/test_128b.yml --out results/remote
+  python 08_server/launcher.py emitter --config 06_configs/test_128b.yml --out results/remote --receivers 10.0.0.2:5000
+The old simulated sets (1 ms, 300.0-501.6 MHz) go with 06_configs/legacy_1ms/test_64b.yml.
 Options that are not the launcher's (--limit, --rfi, --mask, --pacing, ...) are passed to the emitter.
 
 In <out>: config_dedispersion.yml and config_server.yml (generated), server.log, grouper.log, sifter.log,
@@ -32,6 +33,8 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import constants  # noqa: E402
 
 
 # --------------------------------------------------------------------------------------------- pirate configs
@@ -40,12 +43,12 @@ def pirate_configs(cfg, out):
     t, net, s = cfg["test"], cfg["network"], cfg.get("server", {})
     d = dict(s.get("dedispersion", {}))
     dd = {
-        "zone_freq_edges": [float(x) for x in t["band_mhz"]],
-        "zone_nfreq": [int(t["channels"])],
-        "time_sample_ms": float(t.get("sample_ms", 1.0)),
-        "beams_per_gpu": int(t["beams"]),
+        "zone_freq_edges": [float(x) for x in t.get("band_mhz", constants.BAND_EDGES_MHZ)],
+        "zone_nfreq": [int(t.get("channels", constants.N_FINE))],
+        "time_sample_ms": float(t.get("sample_ms", constants.PIRATE_TSAMP_MS)),
+        "beams_per_gpu": int(t.get("beams", constants.N_BEAMS_V1)),
         "dtype": "float16",
-        "time_samples_per_chunk": int(t.get("block_samples", 2048)),
+        "time_samples_per_chunk": int(t.get("block_samples", constants.CHUNK_SAMPLES)),
         "frequency_subband_counts": d.get("frequency_subband_counts", [0, 0, 0, 0, 1]),
         "max_gpu_clag": int(d.get("max_gpu_clag", 5)),
         "beams_per_batch": int(d.get("beams_per_batch", 2)),
@@ -177,6 +180,11 @@ def show_alerts(path, pr):
                 pass
 
 
+def f_top(cfg):
+    """Reference frequency of t_top: test.t_top_ref_mhz, or the highest channel of the real band."""
+    return float(cfg["test"].get("t_top_ref_mhz", constants.F_TOP_MHZ))
+
+
 def start_server(cfg, out, pr):
     net, s = cfg["network"], cfg.get("server", {})
     py, pirate = pirate_environment(cfg)
@@ -191,7 +199,8 @@ def start_server(cfg, out, pr):
     al = s.get("alerts") or {}
     args_s = [py, str(ROOT / "08_server" / "sifter" / "alert_sifter.py"), net.get("sifter", "127.0.0.1:7500"),
               "--out", str(out), "--threshold", str(al.get("threshold", 7.6)), "--dm-min", str(al.get("dm_min", 20)),
-              "--max-beams", str(al.get("max_beams", 8)), "--window-s", str(al.get("window_s", 0.5))]
+              "--max-beams", str(al.get("max_beams", 8)), "--window-s", str(al.get("window_s", 0.5)),
+              "--f-top-mhz", str(f_top(cfg))]
     args_s += ["--dm-max", str(al["dm_max"])] if al.get("dm_max") is not None else []
     args_s += ["--action", str(al["action"])] if al.get("action") else []
     (out / "alerts.jsonl").unlink(missing_ok=True)
@@ -200,7 +209,8 @@ def start_server(cfg, out, pr):
     time.sleep(3)
     g = s.get("grouper", {})
     args_g = [py, str(ROOT / "08_server" / "grouper" / "grouper_v1.py"), net.get("grouper", "127.0.0.1:7000"),
-              "-s", net.get("sifter", "127.0.0.1:7500"), "-t", str(g.get("threshold", 6)), "--out", str(out / "windows")]
+              "-s", net.get("sifter", "127.0.0.1:7500"), "-t", str(g.get("threshold", 6)), "--out", str(out / "windows"),
+              "--f-top-mhz", str(f_top(cfg))]
     args_g += ["--no-windows"] if not g.get("windows", False) else []
     args_g += ["--log-all", str(out / "all_events.log")] if g.get("full_log", True) else []
     args_g += ["--profile"] if g.get("profile", False) else []

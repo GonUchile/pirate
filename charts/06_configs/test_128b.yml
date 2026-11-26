@@ -1,0 +1,74 @@
+# Real CHARTS system, deployment V1 (64 antennas, 1 polarization, 128 beams, one X-engine node in two half-band
+# shards): ONE file for the emitter, the server and the launcher. Values from charts/constants.py
+# (charts-constants c5a9667 and the kotekan send plan, 2026-11-20).
+# The data have to be simulated on this grid (1.0667 ms samples, 0.3 MHz coarse channels centred 300.0-501.3 MHz):
+# the emitter refuses .fil files whose tsamp or band do not match. The old simulated groups use
+# legacy_1ms/test_64b.yml.
+# Paths accept environment variables ($VAR).
+
+test:
+  beams: 128
+  channels: 21504                    # 672 coarse channels × 32; fine index 0 = lowest frequency
+  band_mhz: [299.85, 501.45]         # channel edges (coarse centres 300.0 ... 501.3 MHz)
+  sample_ms: 1.06656                 # what pirate uses: dt_ns_per_seq × 320 (the true sample is 1.066667 ms)
+  block_samples: 2048                # one block (chunk) = 2.184 s
+  dt_ns_per_seq: 3333                # provisional: pirate needs an integer, 10/3 µs is not one (send plan 3.1)
+  seq_per_frb_time_sample: 320       # 32 (up-channelization) × 10 (integration) F-engine spectra
+  t_top_ref_mhz: 501.4453125         # t_top = arrival at the highest fine channel
+
+network:
+  # V1: two shards, each on its own 10/25 GbE link (send plan 3.3). Here one receiver on loopback.
+  receivers: ["127.0.0.1:5000"]
+  connections_per_receiver: 2        # each connection mimics one half-band shard
+  rpc: "127.0.0.1:6000"
+  grouper: "127.0.0.1:7000"
+  sifter: "127.0.0.1:7500"
+
+server:                              # search machine
+  # pirate show dedisperser (charts_128b_dm1000.yml, clag 2): tree history 60.4 GB in RAM + 8.4 GB on the GPU.
+  # Raw ring at 4 bits: 2.8 GB per chunk with 128 beams; 20 chunks (43.7 s, 56 GB) cover the sweep up to
+  # DM 1105 for FETCH. Not yet run with 128 beams (step 4 of the plan).
+  ram_gib: 200
+  gpu_gib: 17
+  ring_blocks: 20
+  cpus: [0]
+  dedispersion:
+    rank: 15                         # DM ≤ ~1180 at 1.0667 ms
+    max_gpu_clag: 2
+    trees:
+      - {num_early_triggers: 0, max_width: 32, wt_dm_downsampling: 64, wt_time_downsampling: 64}
+  grouper:
+    threshold: 6
+    full_log: true
+    profile: false
+    extra: []
+  alerts:
+    threshold: 7.6                   # from the 64-beam runs; to be re-measured at 128 beams
+    dm_min: 20
+    dm_max: null
+    max_beams: 8
+    window_s: 0.5
+    action: null
+
+emitter:                             # can run on another machine
+  set_dir: null      # null = $CHARTS_SET_DIR: a set simulated on this grid
+  sets: [A, B, NEG, P]
+  limit: null
+  prepad_s: 10
+  tail_s: 60
+  beams_with_data: null
+  fill: noise
+  quantization: per_channel          # the rule kotekan implements (send plan 3.5)
+  mask: null
+  rfi:
+    enabled: false
+    line_threshold_db: 10
+    attenuation_db: 0
+  pacing: real-time
+  speed: 1.0
+  processes: 8
+  gpu: false
+  seed: 1
+
+environments:
+  pirate: null

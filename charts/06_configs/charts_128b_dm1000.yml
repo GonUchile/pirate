@@ -1,0 +1,18 @@
+# Real CHARTS system, V1: 128 beams, 21 504 channels, 1.06656 ms samples (charts/constants.py), search up to DM ~1180.
+# Band edges = edges of the 0.3 MHz coarse channels centred 300.0-501.3 MHz: 299.85-501.45 MHz.
+# Rank 15, one tree, maximum boxcar 32 samples (34 ms), no subbands. pirate overwrites zone_freq_edges and
+# time_sample_ms with the X-engine metadata when data arrive; these values match them.
+zone_freq_edges: [299.85, 501.45]
+zone_nfreq: [21504]
+time_sample_ms: 1.06656
+beams_per_gpu: 128
+dtype: float16
+time_samples_per_chunk: 2048
+frequency_subband_counts: [0,0,0,0,1]
+max_gpu_clag: 2
+beams_per_batch: 2
+num_active_batches: 2
+toplevel_tree_rank: 15
+primary_trees:
+  - {num_early_triggers: 0, max_width: 32, wt_dm_downsampling: 64, wt_time_downsampling: 64}
+future_write_max_samples: 5000

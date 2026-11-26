@@ -20,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 if "CHARTS_SUBBAND_RESULTS" not in os.environ:
     sys.exit("ERROR: export CHARTS_SUBBAND_RESULTS=/folder/with/completa_subbandas/and/completa_banda_completa")
 BASE = Path(os.environ["CHARTS_SUBBAND_RESULTS"])   # folder with completa_subbandas/ and completa_banda_completa/
-DD = Path(__file__).resolve().parents[2] / "06_configs" / "charts_64b_dm1000.yml"
+DD = Path(__file__).resolve().parents[2] / "06_configs" / "legacy_1ms" / "charts_64b_dm1000.yml"
 SEQ, DM_MIN, TOL_DM, TOL_T = 200, 20.0, 0.10, 0.05
 RUNS = {"sb": ("completa_subbandas", 6.62), "fb": ("completa_banda_completa", 6.48)}
 

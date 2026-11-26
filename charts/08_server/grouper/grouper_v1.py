@@ -7,7 +7,7 @@ Per chunk, per batch of beams and per tree (all on the GPU except the final grou
   2. The --max-cand highest-S/N candidates per beam are kept and decoded with create_events
      (exact DM, arrival at the bottom edge, width).
   3. Grouping per burst: in pirate's map a burst is a long diagonal, and all its cells share the arrival at the
-     top frequency, t_top = t_event - K*DM (K: delay per unit DM between the bottom edge and 501.6 MHz). Within
+     top frequency, t_top = t_event - K*DM (K: delay per unit DM between the bottom edge and --f-top-mhz). Within
      each beam, from highest to lowest S/N, a candidate is discarded if an already accepted event (from this chunk
      or the previous one, from any tree) has |t_top - t_top'| <= --tol-t and an equal or higher S/N. This way a
      diagonal split into several regions becomes a single event; if the real peak arrives in a later chunk than a
@@ -36,21 +36,21 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from grouper_testbench import VDM, PATCH, writer    # noqa: E402
+import constants  # noqa: E402
 
-SEQ = 200                     # fpga counts per sample (1 ms)
 
-
-def delay_edge_to_top(cfg_yaml):
-    """Seconds per unit DM between the bottom edge of the band and 501.6 MHz."""
+def delay_edge_to_top(cfg_yaml, f_top_mhz):
+    """Seconds per unit DM between the bottom edge of the band and f_top_mhz (the t_top reference)."""
     import pirate_frb as pf
     import tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
         f.write(cfg_yaml)
     cfg = pf.DedispersionConfig.from_yaml(f.name)
     f_lo, f_hi = cfg.zone_freq_edges[0], cfg.zone_freq_edges[-1]
-    s_per_dm_band = 1e-3 / cfg.dm_per_unit_delay()
-    return s_per_dm_band * (f_lo ** -2 - 501.6 ** -2) / (f_lo ** -2 - f_hi ** -2)
+    s_per_dm_band = cfg.time_sample_ms * 1e-3 / cfg.dm_per_unit_delay()
+    return s_per_dm_band * (f_lo ** -2 - f_top_mhz ** -2) / (f_lo ** -2 - f_hi ** -2)
 
 
 def sifter_line(ev, i):
@@ -102,7 +102,8 @@ def run(grouper, sifter, a):
     nbeams, nbatches = grouper.total_beams, grouper.nbatches
     bpb = nbeams // nbatches
     beam_set_id = grouper.xengine_metadata.beamset
-    K = delay_edge_to_top(grouper.dedispersion_config_yaml_string)
+    K = delay_edge_to_top(grouper.dedispersion_config_yaml_string, a.f_top_mhz)
+    s_seq = grouper.xengine_metadata.dt_ns_per_seq * 1e-9          # seconds per seq count (from the X-engine)
     if sifter is not None:
         sifter.send_configuration(
             pirate_yaml=grouper.dedispersion_config_yaml_string,
@@ -246,7 +247,7 @@ def run(grouper, sifter, a):
                 evc = grouper.create_events(ichunk, ct, cb, cd, ci, cs, ck)
                 hb, ht, hd, hi = (cp.asnumpy(x) for x in (cb, ct, cd, ci))
                 snr = np.asarray(evc.snrs)
-                t_top = np.asarray(evc.fpga_timestamps) / SEQ * 1e-3 - np.asarray(evc.dms) * K
+                t_top = np.asarray(evc.fpga_timestamps) * s_seq - np.asarray(evc.dms) * K
                 clock.mark("v1_decode")
                 # grouping per burst (t_top) within each beam, against what was already accepted
                 accepted = []
@@ -342,6 +343,8 @@ def main():
     ap.add_argument("--k", type=int, default=4, help="events per beam and chunk")
     ap.add_argument("--k-total", type=int, default=256, help="events per chunk")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--f-top-mhz", type=float, default=constants.F_TOP_MHZ,
+                    help="reference frequency of t_top (default: highest channel of the real band; 501.6 for the old sets)")
     ap.add_argument("--log-all", type=Path, default=None,
                     help="write all grouped events (without the --k/--k-total caps) to this file")
     ap.add_argument("--profile", action="store_true", help="time per stage in grouper_timings.csv (synchronizes the GPU)")

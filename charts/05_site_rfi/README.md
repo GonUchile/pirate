@@ -89,7 +89,7 @@ Files longer than 4.096 s: bootstrap of contiguous 4.096 s blocks with a random 
 
 **Real time, without writing to disk** (`07_emitter/emitter.py --rfi`):
 ```
-python 08_server/launcher.py local --config 06_configs/test_64b.yml --out results/rfi --rfi --mask 05_site_rfi/mask_m1.npy
+python 08_server/launcher.py local --config 06_configs/legacy_1ms/test_64b.yml --out results/rfi --rfi --mask 05_site_rfi/mask_m1.npy
 ```
 All beams use the same RFI clock (it reaches all of them at once through the sidelobes). The `gain` argument of
 `SiteRfi.apply` gives each beam a different sidelobe gain. On the GPU it costs ~10 ms per block and beam

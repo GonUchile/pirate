@@ -10,13 +10,17 @@ Inputs (in the run folder):
 Criteria (the same as in the offline benchmark):
   - search from DM 20 (events with DM < 20 are discarded, like --dm-min 20)
   - A/B/P hit: same beam, |DM - true DM| <= max(10 %, 1) and |t - true t| <= max(50 ms, optimal boxcar),
-    with t = arrival at 501.6 MHz (the pirate event carries the arrival at the bottom edge of the band;
-    it is moved to 501.6 MHz with the delay of its own DM)
+    with t = arrival at the t_top reference frequency (501.6 MHz in the old sets, the highest channel in the
+    real system; the pirate event carries the arrival at the bottom edge of the band and is moved there with the
+    delay of its own DM)
   - non-FRB FP: % of negatives with any event (any DM) within ±100 ms of t_top
   - noise FP: events outside [t_top - sweep - 2 s, t_top + sweep + 2 s] of all files of the beam
     (and outside the initial padding), per hour of signal-free time, summed over the 64 beams
   - Recall over files with DM <= 1000 (requirement of the test); also over the whole search range
 Reported at S/N >= 5, 6, 7, 8 and at equal noise FP rate (100, 30, 10 and 1 per hour).
+
+Sample time, seq clock and t_top reference are read from emitter.json (runs before 2026-11-25 do not have them:
+1.000 ms, 5000 ns per seq and 501.6 MHz are assumed).
 
 Usage: python evaluate_test_64b.py RUN_FOLDER
 """
@@ -33,8 +37,7 @@ if len(sys.argv) < 2:
 D = Path(sys.argv[1])
 HERE = Path(__file__).resolve().parent
 # dedispersion config: the one the launcher saved in the run, or the one in the repository
-DD = D / "config_dedispersion.yml" if (D / "config_dedispersion.yml").exists() else HERE.parent / "06_configs" / "charts_64b_dm1000.yml"
-SEQ = 200                     # seq per sample (1.000 ms clock of the emitter)
+DD = D / "config_dedispersion.yml" if (D / "config_dedispersion.yml").exists() else HERE.parent / "06_configs" / "legacy_1ms" / "charts_64b_dm1000.yml"
 DM_MIN = 20.0
 TOL_DM, TOL_T, TOL_NEG = 0.10, 0.05, 0.10
 
@@ -46,13 +49,19 @@ def first_existing(*names):
     sys.exit(f"ERROR: none of {names} in {D}")
 
 
+em = json.loads(first_existing("emitter.json", "emisor.json").read_text())
+SAMPLE_S = float(em.get("sample_ms", 1.0)) / 1e3                 # older runs: 1.000 ms
+S_SEQ = float(em.get("dt_ns_per_seq", 5000)) * 1e-9               # seconds per seq count
+F_TOP = float(em.get("t_top_ref_mhz", 501.6))                     # t_top reference of the manifests
+
+
 def delay_edge_to_top():
-    """Seconds per unit DM between the bottom edge of the band (where pirate timestamps the event) and 501.6 MHz."""
+    """Seconds per unit DM between the bottom edge of the band (where pirate timestamps the event) and F_TOP."""
     import pirate_frb as pf
     cfg = pf.DedispersionConfig.from_yaml(str(DD))
     f_lo, f_hi = cfg.zone_freq_edges[0], cfg.zone_freq_edges[-1]
-    s_per_dm_band = 1e-3 / cfg.dm_per_unit_delay()
-    return s_per_dm_band * (f_lo ** -2 - 501.6 ** -2) / (f_lo ** -2 - f_hi ** -2), cfg
+    s_per_dm_band = cfg.time_sample_ms * 1e-3 / cfg.dm_per_unit_delay()
+    return s_per_dm_band * (f_lo ** -2 - F_TOP ** -2) / (f_lo ** -2 - f_hi ** -2), cfg
 
 
 K_TOP, CFG = delay_edge_to_top()
@@ -68,17 +77,16 @@ for line in (D / "sifter.log").read_text(errors="replace").splitlines():
 ev = np.array(ev, dtype=float).reshape(-1, 5)
 ev = ev[ev[:, 1] >= DM_MIN]
 ev_beam, ev_dm, ev_snr = ev[:, 0].astype(int), ev[:, 1], ev[:, 4]
-ev_t = ev[:, 2] / SEQ * 1e-3 - ev_dm * K_TOP            # arrival at 501.6 MHz (s, since the start of the stream)
+ev_t = ev[:, 2] * S_SEQ - ev_dm * K_TOP                 # arrival at F_TOP (s, since the start of the stream)
 
 # ---- ground truth ----
 rows = list(csv.DictReader(open(first_existing("assignment.csv", "asignacion.csv"))))
-em = json.loads(first_existing("emitter.json", "emisor.json").read_text())
 nbeams = em["nbeams"]
-total_s = em.get("total_samples", em.get("total_muestras")) / 1000
-prepad_s = em["prepad"] / 1000
+total_s = em.get("total_samples", em.get("total_muestras")) * SAMPLE_S
+prepad_s = em["prepad"] * SAMPLE_S
 for r in rows:
     r["b"] = int(r["beam"])
-    r["t0"] = int(r.get("start_sample") or r["inicio_muestra"]) / 1000
+    r["t0"] = int(r.get("start_sample") or r["inicio_muestra"]) * SAMPLE_S
     r["t_abs"] = r["t0"] + float(r["t_top_s"])
     r["dmv"] = float(r["dm_equivalente_pos"] if r["set"] == "NEG" else r["dm"])
     r["sweep"] = float(r["barrido_s"])

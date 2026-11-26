@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verifies the alerts of a run against the FRBs injected by the emitter.
 
-For each alert in <run>/alerts.jsonl it looks for the file in the same beam whose arrival at 501.6 MHz matches
+For each alert in <run>/alerts.jsonl it looks for the file in the same beam whose arrival at the t_top reference matches
 (same criteria as evaluate_test_64b.py: |ΔDM| ≤ 10 % and |Δt| ≤ max(50 ms, optimal boxcar); negatives ±100 ms).
 Each alert is classified as true FRB, non-FRB (negative) or false alarm, and the FRBs that should have produced
 an alert (expected S/N ≥ threshold and DM in range) but did not are listed.
@@ -27,10 +27,12 @@ cfg = yaml.safe_load(open(D / "test.yml")) if (D / "test.yml").exists() else {}
 rule = (cfg.get("server") or {}).get("alerts") or {}
 threshold, dm_min, dm_max = rule.get("threshold", 7.6), rule.get("dm_min", 20), rule.get("dm_max")
 dm_search = 1105.0
+em = json.loads((D / "emitter.json").read_text()) if (D / "emitter.json").exists() else {}
+SAMPLE_S = float(em.get("sample_ms", 1.0)) / 1e3                 # older runs: 1.000 ms
 
 rows = list(csv.DictReader(open(D / "assignment.csv")))
 for r in rows:
-    r["b"], r["t_abs"] = int(r["beam"]), int(r["start_sample"]) / 1000 + float(r["t_top_s"])
+    r["b"], r["t_abs"] = int(r["beam"]), int(r["start_sample"]) * SAMPLE_S + float(r["t_top_s"])
     r["dmv"] = float(r["dm_equivalente_pos"] if r["set"] == "NEG" else r["dm"])
     r["box"] = float(r.get("boxcar_opt_ms") or r.get("boxcar_opt_visible_ms") or 0) / 1000
     r["snr_exp"] = float(r.get("snr_esperado") or r.get("snr_visible_esperado") or "nan")
@@ -71,7 +73,7 @@ o = [f"# FRB alerts — {D.name}", "",
 if lat:
     o.append(f"- Latency (end of the pulse at the bottom edge → alert): median {lat[len(lat) // 2]:.2f} s, "
              f"min {lat[0]:.2f} s, max {lat[-1]:.2f} s")
-o += ["", "| alert | beam | DM | S/N | arrival (UTC, 501.6 MHz) | latency (s) | result | file | injected DM | expected S/N |",
+o += ["", "| alert | beam | DM | S/N | arrival (UTC, t_top reference) | latency (s) | result | file | injected DM | expected S/N |",
       "|---|---|---|---|---|---|---|---|---|---|"]
 for al, r, kind in alert_rows:
     fname, dmi, snre = (r["name"], f"{r['dmv']:.1f}", f"{r['snr_exp']:.1f}") if r else ("—", "—", "—")

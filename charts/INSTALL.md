@@ -35,7 +35,7 @@ kmsmith137 it may work, but the network protocol, the configs and the compiled k
 | System CUDA toolkit (`nvcc`) | 13.1 |
 | System compiler | gcc / g++ 13.3 (Ubuntu 24.04) |
 | conda (miniconda or miniforge) | any recent one |
-| RAM | ≥ 150 GB with `06_configs/test_64b.yml` (64 GB with the optimized config) |
+| RAM | ≥ 150 GB with `06_configs/legacy_1ms/test_64b.yml` (64 GB with the optimized config) |
 | Disk | ~10 GB for the environment and the build |
 
 ### Automatic installation
@@ -76,8 +76,8 @@ python -m pip install pipmake                                   # ALWAYS use "py
 ```bash
 conda activate ~/envs/pirate
 pirate_frb --help
-pirate_frb show dedisperser charts/06_configs/charts_64b_dm1000.yml       # tree memory: host_zones / gpu_zones
-pirate_frb time_dedisperser -H -n 24 charts/06_configs/charts_64b_dm1000.yml   # RTX 4090: ~764 beams in real time
+pirate_frb show dedisperser charts/06_configs/charts_128b_dm1000.yml       # tree memory: host_zones / gpu_zones
+pirate_frb time_dedisperser -H -n 24 charts/06_configs/charts_128b_dm1000.yml   # real-time beams (the old 64-beam config gave ~764 on an RTX 4090)
 ```
 
 ### Problems found and how they were solved
@@ -133,7 +133,7 @@ It is deterministic: it generates the same files used in the tests (verified byt
 cd pirate/charts                                  # everything is run from charts/
 conda activate ~/envs/pirate                      # pirate is autodetected (or export CHARTS_PIRATE_ENV=~/envs/pirate)
 export CHARTS_SET_DIR=/path/to/group3
-python 08_server/launcher.py local --config 06_configs/test_64b.yml \
+python 08_server/launcher.py local --config 06_configs/legacy_1ms/test_64b.yml \
     --out results/first --limit 2 --processes 16
 cat results/first/results.md results/first/alerts.md
 ```

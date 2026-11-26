@@ -13,10 +13,14 @@ connection waits for pirate's acknowledgement before the next minichunk: as fast
 `free` (no pause).
 
 Usage:
-  python 07_emitter/emitter.py --config 06_configs/test_64b.yml --out results/run [options that override the YAML]
+  python 07_emitter/emitter.py --config 06_configs/test_128b.yml --out results/run [options that override the YAML]
   e.g. --limit 20 --rfi --mask 05_site_rfi/mask_m1.npy --pacing ack --receivers 10.0.0.2:5000,10.0.0.2:5001
 
 Outputs in --out: assignment.csv (which file goes in which beam and from which sample), emitter.json, emitter.log.
+
+Timing and band come from the test YAML (defaults: the real CHARTS system, charts/constants.py). The emitter refuses
+.fil files whose tsamp or channel grid differ from the YAML: sending data simulated at 1 ms as if they were
+1.0667 ms samples would make pirate report DMs 6.7 % too high.
 """
 import argparse
 import json
@@ -37,8 +41,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from sources import FOLDERS, BeamReader, build_streams, noise_8bit, precomputed_fill  # noqa: E402
 from protocol import MINICHUNK_SAMPLES, Connection, metadata_yaml, pack_int4  # noqa: E402
-
-DT_NS_PER_SEQ = 5000                                 # 5 µs per seq count; 1 ms = 200 counts
+from sources import read_header  # noqa: E402
+sys.path.insert(0, str(HERE.parent))
+import constants as K  # noqa: E402
 
 
 # ---------------------------------------------------------------------------------------------- configuration
@@ -47,8 +52,10 @@ def load_config(a):
     t, net, e = cfg.get("test", {}), cfg.get("network", {}), cfg.get("emitter", {})
     root = HERE.parent                               # the charts/ folder: 05_site_rfi/ and relative paths (independent of the YAML location)
     c = dict(
-        beams=t.get("beams", 64), channels=t.get("channels", 21504), band=t.get("band_mhz", [299.8497764530551, 501.7502235469449]),
-        sample_ms=t.get("sample_ms", 1.0), T=t.get("block_samples", 2048),
+        beams=t.get("beams", K.N_BEAMS_V1), channels=t.get("channels", K.N_FINE), band=t.get("band_mhz", list(K.BAND_EDGES_MHZ)),
+        sample_ms=t.get("sample_ms", K.PIRATE_TSAMP_MS), T=t.get("block_samples", K.CHUNK_SAMPLES),
+        dt_ns_per_seq=int(t.get("dt_ns_per_seq", K.DT_NS_PER_SEQ)), seq_per_sample=t.get("seq_per_frb_time_sample"),
+        t_top_ref_mhz=float(t.get("t_top_ref_mhz", K.F_TOP_MHZ)),
         receivers=net.get("receivers", ["127.0.0.1:5000"]), connections=net.get("connections_per_receiver", 4),
         set_dir=os.path.expandvars(str(e.get("set_dir") or "$CHARTS_SET_DIR")), sets=e.get("sets", ["A", "B", "NEG", "P"]),
         limit=e.get("limit"), prepad_s=e.get("prepad_s", 10.0), tail_s=e.get("tail_s", 60.0),
@@ -72,6 +79,25 @@ def load_config(a):
     if c["mask"] and not os.path.isabs(c["mask"]):
         c["mask"] = str((Path.cwd() / c["mask"]).resolve()) if (Path.cwd() / c["mask"]).exists() else str(root / c["mask"])
     return c
+
+
+def check_data(c, folder):
+    """The first .fil of the set must have the tsamp and channel grid of the YAML (see the module docstring)."""
+    fil = next(iter(sorted(folder.glob("*.fil"))), None)
+    if fil is None:
+        return
+    h = read_header(fil)
+    width = (c["band"][1] - c["band"][0]) / c["channels"]
+    problems = []
+    if abs(h["tsamp"] * 1e3 - c["sample_ms"]) > 1e-3 * c["sample_ms"]:
+        problems.append(f"tsamp {h['tsamp'] * 1e3:.6g} ms vs sample_ms {c['sample_ms']}")
+    if h.get("nchans") != c["channels"]:
+        problems.append(f"{h.get('nchans')} channels vs {c['channels']}")
+    if abs(h["fch1"] - (c["band"][1] - width / 2)) > 0.1 * width or abs(abs(h["foff"]) - width) > 1e-3 * width:
+        problems.append(f"fch1 {h['fch1']:.6f} / foff {h['foff']:.6g} MHz vs band {c['band']} MHz")
+    if problems:
+        sys.exit(f"ERROR: {fil.name} does not match the YAML: {'; '.join(problems)}. Data simulated on the old grid "
+                 "(1 ms, 300.0-501.6 MHz) go with 06_configs/legacy_1ms/test_64b.yml")
 
 
 # ------------------------------------------------------------------------------------------ preparation processes
@@ -154,7 +180,7 @@ def prepare(w, beams, c, segments, n_data, total, shm_data, shm_so, tasks, done)
 # ----------------------------------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", help="test YAML (06_configs/test_64b.yml)")
+    ap.add_argument("--config", help="test YAML (06_configs/test_128b.yml)")
     ap.add_argument("--out", required=True, type=Path, help="output folder")
     ap.add_argument("--receivers", help="comma-separated list of host:port")
     ap.add_argument("--connections", type=int, help="connections per receiver")
@@ -176,21 +202,28 @@ def main():
 
     nb, nch, T = c["beams"], c["channels"], c["T"]
     n_data = nb if c["beams_with_data"] is None else max(1, min(c["beams_with_data"], nb))
-    seq_per_sample = int(round(c["sample_ms"] * 1e6 / DT_NS_PER_SEQ))
+    dt_ns = c["dt_ns_per_seq"]
+    seq_per_sample = int(c["seq_per_sample"] or round(c["sample_ms"] * 1e6 / dt_ns))
+    if abs(seq_per_sample * dt_ns / 1e6 - c["sample_ms"]) > 1e-3 * c["sample_ms"]:
+        sys.exit(f"ERROR: dt_ns_per_seq {dt_ns} × seq_per_frb_time_sample {seq_per_sample} = "
+                 f"{seq_per_sample * dt_ns / 1e6} ms, but sample_ms = {c['sample_ms']}")
     nmc = T // MINICHUNK_SAMPLES
     if not c["set_dir"] or "$" in c["set_dir"] or not (Path(c["set_dir"]) / FOLDERS[c["sets"][0]] / "manifest.csv").exists():
         sys.exit(f"ERROR: data not found in set_dir={c['set_dir']!r}. export CHARTS_SET_DIR=/path/to/group3 "
                  "(with A_snr_fijo/, B_amplitud_fija/, ... and their manifest.csv), or --set-dir, or emitter.set_dir in the YAML")
-    segments, assignment, total = build_streams(c["set_dir"], c["sets"], n_data, int(c["prepad_s"] * 1000),
-                                                int(c["tail_s"] * 1000), c["seed"], c["limit"], T)
+    check_data(c, Path(c["set_dir"]) / FOLDERS[c["sets"][0]])
+    samples = lambda sec: int(round(sec * 1000 / c["sample_ms"]))  # noqa: E731
+    segments, assignment, total = build_streams(c["set_dir"], c["sets"], n_data, samples(c["prepad_s"]),
+                                                samples(c["tail_s"]), c["seed"], c["limit"], T)
     nchunks = total // T
     with open(a.out / "assignment.csv", "w", newline="") as f:
         import csv
         fields = list(dict.fromkeys(k for r in assignment for k in r))
         w = csv.DictWriter(f, fieldnames=fields); w.writeheader(); w.writerows(assignment)
-    info(f"{len(assignment)} files in {n_data} of {nb} beams; {total / 1000:.0f} s per beam ({nchunks} blocks of {T}); "
+    info(f"{len(assignment)} files in {n_data} of {nb} beams; {total * c['sample_ms'] / 1000:.0f} s per beam ({nchunks} blocks of {T}); "
          f"{nch} channels; quantization {c['quantization']}; RFI {'yes' if c['rfi'].get('enabled') else 'no'}; "
-         f"mask {c['mask'] or 'no'}; pacing {c['pacing']} ×{c['speed']}")
+         f"mask {c['mask'] or 'no'}; pacing {c['pacing']} ×{c['speed']}; sample {c['sample_ms']} ms "
+         f"(dt_ns_per_seq {dt_ns} × {seq_per_sample}); band {c['band']} MHz")
 
     # shared memory: 2 buffers of [beam, channel, T/2] plus scales/offsets
     # send layout [slot, minichunk, beam, channel, ...]: the channel range of one connection in one minichunk
@@ -240,7 +273,7 @@ def main():
     conns = []
     for k in range(nconn):
         ch0, ch1 = int(cuts[k]), int(cuts[k + 1])
-        meta = metadata_yaml([nch], c["band"], list(range(nb)), list(range(ch0, ch1)), unix0, DT_NS_PER_SEQ, seq_per_sample)
+        meta = metadata_yaml([nch], c["band"], list(range(nb)), list(range(ch0, ch1)), unix0, dt_ns, seq_per_sample)
         conns.append((Connection(c["receivers"][k % len(c["receivers"])], meta, ack=c["pacing"] == "ack"), ch0, ch1))
     info(f"{nconn} connections open to {', '.join(c['receivers'])}")
 
@@ -280,7 +313,7 @@ def main():
                 raise RuntimeError("; ".join(errors[:3]))
             if (ichunk + 1) % 10 == 0 or ichunk + 1 == nchunks:
                 dt = time.monotonic() - t_start
-                info(f"block {ichunk + 1}/{nchunks}, {dt:.0f} s, rate {(ichunk + 1) * T / 1000 / dt:.2f}× real time; "
+                info(f"block {ichunk + 1}/{nchunks}, {dt:.0f} s, rate {(ichunk + 1) * T * c['sample_ms'] / 1000 / dt:.2f}× real time; "
                      f"per block: waiting for preparation {t_prep / (ichunk + 1):.2f} s, sending {t_send / (ichunk + 1):.2f} s")
     finally:
         for q in tasks:
@@ -289,12 +322,13 @@ def main():
             con.close()
         dt = time.monotonic() - t_start
         summary = dict(nbeams=nb, beams_with_data=n_data, nchan=nch, T=T, total_samples=total, nchunks=nchunks,
-                       files=len(assignment), prepad=int(c["prepad_s"] * 1000), tail=int(c["tail_s"] * 1000),
-                       dt_ns_per_seq=DT_NS_PER_SEQ, seq_per_frb_time_sample=seq_per_sample, zone_freq_edges=c["band"],
+                       files=len(assignment), prepad=samples(c["prepad_s"]), tail=samples(c["tail_s"]),
+                       dt_ns_per_seq=dt_ns, seq_per_frb_time_sample=seq_per_sample, zone_freq_edges=c["band"],
+                       sample_ms=c["sample_ms"], t_top_ref_mhz=c["t_top_ref_mhz"],
                        receivers=c["receivers"], connections=nconn, quantization=c["quantization"],
                        scale_sigma=0.5, offset_sigma=0.0 if c["quantization"] == "per_channel" else 0.125,
                        site_rfi=c["rfi"] if c["rfi"].get("enabled") else None, mask=c["mask"], pacing=c["pacing"],
-                       speed=c["speed"], duration_s=dt, measured_rate=nchunks * T / 1000 / max(dt, 1e-9),
+                       speed=c["speed"], duration_s=dt, measured_rate=nchunks * T * c["sample_ms"] / 1000 / max(dt, 1e-9),
                        minichunks_dropped_by_pirate=sum(x[0].dropped for x in conns) if c["pacing"] == "ack" else None,
                        start_unix=unix0 / 1e9, errors=errors)
         json.dump(summary, open(a.out / "emitter.json", "w"), indent=1)

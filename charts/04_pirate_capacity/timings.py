@@ -1,11 +1,11 @@
-"""Memory and real-time capacity of pirate for 64 beams × 21 504 channels, sweeping rank, block size, max_gpu_clag
+"""Memory and real-time capacity of pirate for the real CHARTS system (charts_128b_dm1000.yml: 128 beams × 21 504 channels, 1.06656 ms), sweeping rank, block size, max_gpu_clag
 and number of trees. For each case: `pirate_frb show dedisperser` (tree state in GPU/RAM, PCIe at real time) and
 `pirate_frb time_dedisperser -H -n 24` (reserved memory, real-time beams with the GPU at 100 %).
 Output: timings.json (read by fig_capacity.py). Run it from a scratch folder: it writes one .yml per case.
 """
 import re, subprocess, json, itertools, statistics
 from pathlib import Path
-base = (Path(__file__).resolve().parent.parent / "06_configs" / "charts_64b_dm1000.yml").read_text()
+base = (Path(__file__).resolve().parent.parent / "06_configs" / "charts_128b_dm1000.yml").read_text()
 T1 = "  - {num_early_triggers: 0, max_width: 32, wt_dm_downsampling: 64, wt_time_downsampling: 64}\n"
 T2 = "  - {num_early_triggers: 0, max_width: 16, wt_dm_downsampling: 64, wt_time_downsampling: 64}\n"
 T3 = "  - {num_early_triggers: 0, max_width:  8, wt_dm_downsampling: 64, wt_time_downsampling: 64}\n"

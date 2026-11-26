@@ -1,3 +1,6 @@
+# LEGACY (runs up to 2026-11-19): 64-beam test on the simulated group 3, which uses the old approximate grid
+# (1.000 ms samples, 672 coarse channels over 300.0-501.6 MHz). Kept to reproduce docs/RESULTS_64beams.md.
+# For the real CHARTS system use ../test_128b.yml.
 # 64-beam test: ONE file for the emitter, the server and the launcher.
 # The values are those of the runs reported in docs/RESULTS_64beams.md.
 # Paths accept environment variables ($VAR).
@@ -8,6 +11,8 @@ test:
   band_mhz: [299.8497764530551, 501.7502235469449]
   sample_ms: 1.0
   block_samples: 2048                # one block (chunk) = 2.048 s
+  dt_ns_per_seq: 5000                # emitter clock of these runs: 5 µs per seq, 200 seq per sample
+  t_top_ref_mhz: 501.6               # t_top of the group-3 manifests = arrival at 501.6 MHz
 
 network:
   # pirate server receivers: the emitter connects here. For an emitter on another machine, use the IP of the

@@ -24,12 +24,13 @@ runs with RFI (10). `docs/` and `figures/` are for reading.
 
 | Folder | Purpose | Needed to run the test? |
 |---|---|---|
+| `constants.py` | CHARTS system constants (band, channels, 1.0667 ms sample, pirate clock, antennas), copied from `charts-experiment/charts-constants` with `check_against_package()`. Everything new reads it | — |
 | `01_simulator/` | Generates the 4000 test `.fil` files (FRBs simulated with shapes from the CHIME catalog): `12_generate_comparison_set_21504.py` and its dependencies, catalogs and draws | yes, once (the data are not in git) |
 | `02_quantization/` | Study of the 8 → 4-bit conversion: theory (`quantization_theory.py`), S/N measured on the set (`quantization_21504.py`), range loss (`fig_quantization_range.py`), file validation and figures. It defined how the emitter quantizes. Backs `docs/ANALYSIS_pirate_quantization_…` | no |
 | `03_offline_search/` | pirate on single `.fil` files, without the network: `pirate_fil_search.py` and the S/N calibration with pulses of known S/N (`calibrate_snr.py`) | no |
 | `04_pirate_capacity/` | How much GPU and RAM memory pirate needs and how many beams it can process in real time, depending on maximum DM (`toplevel_tree_rank`), block size and `max_gpu_clag` (`sweep.py`, `timings.py`, figure `pirate_capacity.png`). Used to choose the config | no |
 | `05_site_rfi/` | RFI measured at the site: ×32 channelization, RFI model, masks m1/m2, injection (`site_rfi.py`, used by the emitter with `--rfi`), .fil header reading (`sigproc.py`) | only with RFI |
-| `06_configs/` | `test_64b.yml`: **the only config** of the test (beams, channels, network, memory, dedispersion, grouper, alerts, emitter). The others are the pirate configs of the reported runs | yes |
+| `06_configs/` | `test_128b.yml` (real system, V1) and `legacy_1ms/test_64b.yml` (old simulated sets): **the only config** of a test (beams, channels, network, memory, dedispersion, grouper, alerts, emitter). The others are the pirate configs of the reported runs | yes |
 | `07_emitter/` | The standalone emitter (no pirate): `protocol.py` (bytes of the network protocol), `quantization.py` (8 → 4 bits, mask), `sources.py` (where the data come from), `emitter.py` (processes + connections) | yes |
 | `08_server/` | `launcher.py` (builds pirate's configs from the YAML and starts sifter, grouper and pirate; modes `server`, `emitter`, `local`), `grouper/` (grouper v1 and v0) and `sifter/alert_sifter.py` (decides what is an FRB and emits the alerts; pirate's FrbSifter gRPC service) | yes |
 | `09_evaluation/` | Analysis of the runs (see the table below) | yes (`evaluate_test_64b.py`) |
@@ -62,7 +63,7 @@ All of them read a run folder (the one the launcher leaves) and write their tabl
 | `09_evaluation/loss_analysis_64b.py`, `nearby_events_64b.py` | Missed FRBs and events near each file |
 | `09_evaluation/show_windows.py` | Shows windows of the DM-time map saved by the grouper |
 | `09_evaluation/map_statistics/` | Map statistics: noise vs signal, measured vs expected S/N (`map_statistics.py`) and why each FRB is missed (`missed.py`) |
-| `09_evaluation/subbands/` | Full band vs subbands `[0,0,1,2,1]` file by file (`paired_comparison.py`; config `06_configs/charts_64b_dm1000_sb1.yml`) |
+| `09_evaluation/subbands/` | Full band vs subbands `[0,0,1,2,1]` file by file (`paired_comparison.py`; config `06_configs/legacy_1ms/charts_64b_dm1000_sb1.yml`) |
 | `10_rfi_analysis/analyze_all.py` | Count of all candidates with and without RFI (without the grouper caps) |
 | `10_rfi_analysis/compare_diag.py` | Grouper and mask variants, with correction for chance hits |
 | `10_rfi_analysis/analyze_full_runs.py` | Full runs with mask: recall, FA and chance hits |
