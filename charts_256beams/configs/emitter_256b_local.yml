@@ -1,0 +1,36 @@
+# Test emitter (charts/07_emitter/emitter.py) for MODE=local of run_chain.sh: 256 beams on the real CHARTS grid,
+# only beam 0 reads the simulated group 3 (CHARTS_SET_DIR, regenerated on the real grid 2026-11-25) and the other
+# 255 get precomputed noise, so that the emitter is not the bottleneck. Only the test, network and emitter sections
+# are used.
+test:
+  beams: 256
+  channels: 21504
+  band_mhz: [299.85, 501.45]
+  sample_ms: 1.06656
+  block_samples: 2048
+  dt_ns_per_seq: 3333
+  seq_per_frb_time_sample: 320
+  t_top_ref_mhz: 501.4453125
+
+network:
+  receivers: ["127.0.0.1:5000", "127.0.0.1:5001", "127.0.0.1:5002", "127.0.0.1:5003"]
+  connections_per_receiver: 1
+
+emitter:
+  set_dir: null                      # null = $CHARTS_SET_DIR
+  sets: [A, B, NEG, P]
+  limit: 2                           # first N files of each set (run_chain.sh: LIMIT)
+  prepad_s: 10
+  tail_s: 60
+  beams_with_data: 1
+  fill: noise
+  quantization: per_channel
+  mask: null
+  rfi:
+    enabled: false
+  pacing: real-time
+  speed: 1.0
+  processes: 8
+  gpu: false
+  seed: 1
+  precomputed_noise: true

@@ -4,7 +4,9 @@ An experimental GPU-based fast transient search, intended for use in CHORD.
 
 > **CHARTS fork:** the [`charts/`](charts/) folder holds the CHARTS real-time FRB search built on pirate
 > (64 beams × 21 504 channels: data emitter, grouper, FRB alerts, evaluation). Start at [`charts/README.md`](charts/README.md).
-> Everything outside `charts/` is upstream pirate ([kmsmith137/pirate](https://github.com/kmsmith137/pirate)) unchanged.
+> [`charts_256beams/`](charts_256beams/) holds the 256-beam chain (grouper v2, FETCH, baseband flag); rebuilding from
+> scratch: [`charts_256beams/REBUILD.md`](charts_256beams/REBUILD.md).
+> Everything outside `charts/` and `charts_256beams/` is upstream pirate ([kmsmith137/pirate](https://github.com/kmsmith137/pirate)) unchanged.
 
 Some notes/caveats:
 

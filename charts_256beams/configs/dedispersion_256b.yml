@@ -1,0 +1,19 @@
+# 256 beams × 21 504 channels on one RTX 4090, real CHARTS grid (charts/constants.py): 1.06656 ms samples (pirate
+# clock dt_ns_per_seq 3333 × 320), band edges 299.85-501.45 MHz. Rank 15, one tree, maximum boxcar 32 samples,
+# no subbands, max_gpu_clag 1 (with 2 the tree does not leave GPU memory for the grouper and FETCH; T18).
+# pirate overwrites zone_freq_edges, time_sample_ms and beams_per_gpu with the X-engine metadata when data arrive:
+# tools/verify_metadata.py checks that they match.
+zone_freq_edges: [299.85, 501.45]
+zone_nfreq: [21504]
+time_sample_ms: 1.06656
+beams_per_gpu: 256
+dtype: float16
+time_samples_per_chunk: 2048
+frequency_subband_counts: [0,0,0,0,1]
+max_gpu_clag: 1
+beams_per_batch: 2
+num_active_batches: 2
+toplevel_tree_rank: 15
+primary_trees:
+  - {num_early_triggers: 0, max_width: 32, wt_dm_downsampling: 64, wt_time_downsampling: 64}
+future_write_max_samples: 5000

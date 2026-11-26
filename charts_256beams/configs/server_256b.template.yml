@@ -1,0 +1,34 @@
+# pirate server for the 256-beam chain. Template: run_chain.sh replaces __RX_LIST__ with the receiver list
+# ('ip:port', ...), __RING__ and __HOSTMEM__, and writes server_256b.yml in the output folder.
+# MODE=xnode: one receiver per X-engine sender (V1: two half-band shards, each on its own link).
+# MODE=local (validation with the test emitter): 4 receivers on 127.0.0.1 (with 2 the local reception did not go
+# beyond ~15.7 Gbit/s).
+#
+# - Rate with 256 beams: 256 × 21 504 × 4 bits / 1.0667 ms ≈ 20.6 Gbit/s in total (+ ~3 % of scales); one pirate
+#   receiver reached ~13.5 Gbit/s in local tests, so at least 2.
+# - Raw ring of __RING__ chunks (MODE=xnode: 20 = 43.7 s): FETCH builds the frequency-time from here and needs the
+#   whole sweep of the pulse (32.8 s at DM 1107) plus the image margin. In local mode the launcher uses 12
+#   (26.2 s, FETCH up to DM ~700), because with 20 the test emitter does not fit in the RAM.
+# - RAM: tree history 120.7 GiB (pirate show dedisperser) + ring 256 beams × 5.42 GiB per chunk → pool of
+#   __HOSTMEM__ GiB.
+# - GPU: the dedispersion asks for ~12.4 GiB → pool of 13.5 GiB (leaves ~9 GiB for the grouper and FETCH).
+# - nfs_dir in /dev/shm (RAM): WriteFiles writes there the frames FETCH asks for; fetch_stage.py deletes them.
+num_servers: 1
+server_cpus: [ 0 ]
+host_memory_per_server: '__HOSTMEM__ GiB'
+gpu_memory_per_server: '13.5 GiB'
+use_hugepages: false
+ringbuf_nchunks: __RING__
+data_ip_addrs:
+  - [ __RX_LIST__ ]
+rpc_ip_addrs:
+  - '127.0.0.1:6000'
+grouper_ip_addrs:
+  - '127.0.0.1:7000'
+min_data_mtu: 1500
+min_rpc_mtu: 1500
+ssd_dirs: [ '/dev/shm/pirate_ssd' ]
+ssd_threads_per_server: 1
+nfs_dir: '/dev/shm/pirate_fetch'
+nfs_threads_per_server: 2
+check_mountpoints: [ ]
