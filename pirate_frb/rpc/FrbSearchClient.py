@@ -2,9 +2,11 @@
 
 import functools
 import datetime
+from dataclasses import dataclass
 
 import yaml
 import grpc
+import numpy as np
 from .grpc import frb_search_pb2
 from .grpc import frb_search_pb2_grpc
 from .FileSubscriber import FileSubscriber
@@ -13,6 +15,21 @@ from .FileSubscriber import FileSubscriber
 # field (see notes/grpc.md). The server rejects any RPC whose value does not
 # match its own PROTOCOL_VERSION_CURRENT, catching out-of-sync pirate builds.
 _PROTOCOL_VERSION = frb_search_pb2.PROTOCOL_VERSION_CURRENT
+
+
+@dataclass
+class RawFrame:
+    """One frame returned by FrbSearchClient.read_frames(): raw data of one beam over one time chunk.
+
+    'data' is uint8 with shape (nfreq, ntime // 2) (int4 packed two per byte, -8 = missing sample) and
+    'scales_offsets' is float16 with shape (nfreq, ntime // 256, 2), as in AssembledFrame.from_asdf().
+    """
+    beam_id: int
+    time_chunk_index: int
+    nfreq: int
+    ntime: int
+    data: np.ndarray
+    scales_offsets: np.ndarray
 
 
 class FrbSearchClient:
@@ -43,7 +60,9 @@ class FrbSearchClient:
             server_address: gRPC server address (e.g. "127.0.0.1:6000")
         """
         self.server_address = server_address
-        self.channel = grpc.insecure_channel(server_address)
+        # ReadFrames sends one whole frame per message (~22 MB at 21504 channels), above gRPC's default
+        # 4 MB receive limit.
+        self.channel = grpc.insecure_channel(server_address, options=[('grpc.max_receive_message_length', -1)])
         self.stub = frb_search_pb2_grpc.FrbSearchStub(self.channel)
         # Cache for the X-engine metadata YAML string, populated by
         # _try_xengine_metadata() once the server has it (static thereafter).
@@ -256,6 +275,35 @@ class FrbSearchClient:
         )
         response = self.stub.WriteFiles(request)
         return list(response.filename_list)
+
+    def read_frames(self, beam_id: int, fpga_seq_start: int, fpga_seq_end: int) -> list:
+        """Copy raw frames of one beam out of the server's ring buffer, by sending a ReadFrames RPC.
+
+        In-memory alternative to write_files() for a client that only needs the data (no files are written).
+        Returns the frames of 'beam_id' in time chunks overlapping fpga_seq_start <= f < fpga_seq_end that are
+        fully assembled and still in the ring buffer when the server handles the call, in ascending time-chunk
+        order. Frames that are not yet assembled, have left the ring buffer, or are no longer in memory are
+        silently omitted: compare the returned time_chunk_index values with the requested range, and retry
+        later for chunks that were still in the future (see get_status().rb_assembled). Note that a frame leaves
+        memory not only under memory pressure, but also as soon as write_files() (or a stream) has written it
+        to the server's SSD.
+
+        Each frame is a RawFrame with attributes beam_id, time_chunk_index, nfreq, ntime, data (uint8 array of
+        shape (nfreq, ntime // 2): int4 packed two per byte, as in AssembledFrame.from_asdf()) and scales_offsets
+        (float16 array of shape (nfreq, ntime // 256, 2)). A frame of 21504 channels x 2048 samples is ~22 MB.
+        """
+        request = frb_search_pb2.ReadFramesRequest(
+            protocol_version=_PROTOCOL_VERSION,
+            beam_id=beam_id,
+            fpga_seq_start=fpga_seq_start,
+            fpga_seq_end=fpga_seq_end
+        )
+        frames = []
+        for r in self.stub.ReadFrames(request):
+            data = np.frombuffer(r.data, dtype=np.uint8).reshape(r.nfreq, r.ntime // 2)
+            so = np.frombuffer(r.scales_offsets, dtype=np.float16).reshape(r.nfreq, r.ntime // 256, 2)
+            frames.append(RawFrame(beam_id, r.time_chunk_index, r.nfreq, r.ntime, data, so))
+        return frames
 
     def start_stream(
         self,

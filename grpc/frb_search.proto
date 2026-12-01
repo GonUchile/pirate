@@ -63,6 +63,25 @@ service FrbSearch {
   // is processed.
   rpc WriteFiles (WriteFilesRequest) returns (WriteFilesResponse);
 
+  // Copy raw frames (int4 data + scales/offsets) of one beam out of the ring
+  // buffer, in memory: an alternative to WriteFiles for clients that only need
+  // the data, with no files. The stream carries one message per frame, in
+  // ascending time-chunk order: every frame of 'beam_id' in a chunk overlapping
+  // [fpga_seq_start, fpga_seq_end) that is fully assembled (frame_id below
+  // GetStatusResponse.rb_assembled) and still in the ring buffer when the call
+  // is handled. Frames not yet assembled, already evicted, or no longer in
+  // memory are silently omitted. A frame leaves memory under memory pressure,
+  // and also once WriteFiles or a stream has written it to the SSD (the
+  // FileWriter frees it then). The caller compares the returned
+  // time_chunk_index values with the requested range, and may retry later for
+  // chunks that were still in the future. There are no "future reads".
+  //
+  // Each message holds a whole frame (nfreq * ntime / 2 bytes of data, ~22 MB
+  // for 21504 channels x 2048 samples), above gRPC's default 4 MB receive
+  // limit: clients must raise their max receive message length
+  // (FrbSearchClient does).
+  rpc ReadFrames (ReadFramesRequest) returns (stream ReadFramesResponse);
+
   // Subscribe to a stream of filenames. The connection can be closed by the client
   // at any time, or by the server on shutdown or exception.
   //
@@ -206,6 +225,25 @@ message WriteFilesResponse {
   // future_write_max_samples) is reported only implicitly, via the missing
   // filenames.
   repeated string filename_list = 1;
+}
+
+// Request message for ReadFrames. The fpga-seq range is half-open, and is
+// mapped to time chunks as in WriteFilesRequest.
+message ReadFramesRequest {
+  uint32 protocol_version = 1;        // client's PROTOCOL_VERSION_CURRENT (see ProtocolVersion)
+  int64 beam_id = 2;                  // one beam per call
+  int64 fpga_seq_start = 3;           // Start of fpga-seq range (inclusive)
+  int64 fpga_seq_end = 4;             // End of fpga-seq range (exclusive)
+}
+
+// One frame per message of the ReadFrames stream. The arrays have the same
+// layout as AssembledFrame (and as its ASDF file).
+message ReadFramesResponse {
+  int64 time_chunk_index = 1;
+  int64 nfreq = 2;
+  int64 ntime = 3;
+  bytes scales_offsets = 4;           // float16, shape (nfreq, ntime/256, 2): {scale, offset} per minichunk
+  bytes data = 5;                     // int4 packed two per byte, as uint8 shape (nfreq, ntime/2)
 }
 
 // Request message for SubscribeFiles (opens the notification stream).

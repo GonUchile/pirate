@@ -77,9 +77,11 @@ struct FrbGrouperClient;  // FrbGrouper.hpp (producer-side grouper connection)
 // Note that FrbServer::start() also spawns a grpc service with its own worker
 // threads. These threads will be unpinned (default system-wide affinity), since
 // they're spawned lazily by gRPC's runtime. This is fine for now, since all
-// RPCs are "lightweight". (In the future, when we define "heavyweight" RPCs
-// for e.g. injections, then we may want to look at gRPC's ResourceQuota and
-// custom thread pool mechanisms.)
+// RPCs are "lightweight". The heaviest is ReadFrames, which copies whole
+// frames (~22 MB each at 21504 channels) into its response stream, with no
+// lock held. (In the future, when we define "heavyweight" RPCs for e.g.
+// injections, then we may want to look at gRPC's ResourceQuota and custom
+// thread pool mechanisms.)
 
 
 struct FrbServer

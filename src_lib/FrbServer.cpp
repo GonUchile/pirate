@@ -93,6 +93,7 @@ public:
     void _GetStatus(const fs::GetStatusRequest *request, fs::GetStatusResponse *response);
     void _GetXEngineMetadata(const fs::GetXEngineMetadataRequest *request, fs::GetXEngineMetadataResponse *response);
     void _WriteFiles(const fs::WriteFilesRequest *request, fs::WriteFilesResponse *response);
+    void _ReadFrames(grpc::ServerContext* context, const fs::ReadFramesRequest *request, grpc::ServerWriter<fs::ReadFramesResponse>* writer);
     void _SubscribeFiles(grpc::ServerContext* context, const fs::SubscribeFilesRequest *request, grpc::ServerWriter<fs::SubscribeFilesResponse>* writer);
     void _GetConfig(const fs::GetConfigRequest *request, fs::GetConfigResponse *response);
     void _MonitorRingbuf(grpc::ServerContext* context, grpc::ServerWriter<fs::MonitorRingbufResponse>* writer);
@@ -119,6 +120,11 @@ public:
         grpc::ServerContext* context,
         const fs::WriteFilesRequest* request,
         fs::WriteFilesResponse* response) override;
+
+    grpc::Status ReadFrames(
+        grpc::ServerContext* context,
+        const fs::ReadFramesRequest* request,
+        grpc::ServerWriter<fs::ReadFramesResponse>* writer) override;
 
     grpc::Status SubscribeFiles(
         grpc::ServerContext* context,
@@ -2144,6 +2150,122 @@ grpc::Status FrbRpcService::WriteFiles(
         return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
     } catch (...) {
         return grpc::Status(grpc::StatusCode::INTERNAL, "Unknown error in WriteFiles");
+    }
+}
+
+// ---- ReadFrames ----
+//
+// Copies frames of one beam out of the ring buffer (see the rpc comment in
+// frb_search.proto). The frames are looked up under the server lock, with the
+// same frame_id arithmetic as _WriteFiles. Then each frame's arrays are
+// snapshotted under the frame's own mutex and serialized with no lock held:
+// copying an Array<void> bumps the refcount of the slab behind it, so the
+// memory stays valid even if the reaper frees the frame right after the
+// snapshot (same pattern as AssembledFrame::randomize()).
+//
+// Only frames below rb_assembled are returned. Their host arrays are complete,
+// and nothing writes to them afterwards (the processing thread's H2G copy and
+// the FileWriter only read them), so copying them concurrently is safe without
+// waiting for rb_processed.
+void FrbRpcService::_ReadFrames(
+    grpc::ServerContext* context,
+    const fs::ReadFramesRequest *request,
+    grpc::ServerWriter<fs::ReadFramesResponse>* writer)
+{
+    FrbServer *s = state;
+
+    long beam_id        = request->beam_id();
+    long fpga_seq_start = request->fpga_seq_start();
+    long fpga_seq_end   = request->fpga_seq_end();
+
+    if ((fpga_seq_start < 0) || (fpga_seq_end <= fpga_seq_start)) {
+        stringstream ss;
+        ss << "ReadFrames: invalid fpga_seq range [" << fpga_seq_start << ", "
+            << fpga_seq_end << ") (require 0 <= fpga_seq_start < fpga_seq_end)";
+        throw runtime_error(ss.str());
+    }
+
+    vector<shared_ptr<AssembledFrame>> frames;   // ascending time_chunk_index
+
+    {
+        unique_lock<std::mutex> server_lock(s->mutex);
+
+        if (!s->rb_initialized)
+            throw runtime_error("ReadFrames: server has not yet established an initial fpga chunk");
+
+        auto it = s->beam_id_to_index.find(beam_id);
+        if (it == s->beam_id_to_index.end()) {
+            stringstream ss;
+            ss << "ReadFrames: unknown beam_id " << beam_id;
+            throw runtime_error(ss.str());
+        }
+
+        long ibeam = it->second;
+        long rb_nbeams = s->metadata->get_nbeams();
+        long rb_size = s->frame_ringbuf.size();
+        long seq_per_chunk = s->frame_allocator->params.time_samples_per_chunk * s->metadata->seq_per_frb_time_sample;
+        xassert(seq_per_chunk > 0);
+
+        // Requested chunks (see _WriteFiles for the fpga-seq -> chunk mapping),
+        // clamped to the chunks that can hold a frame in [rb_start, rb_assembled).
+        // The clamp also keeps the loop short when fpga_seq_end is huge.
+        long chunk_lo = max(fpga_seq_start / seq_per_chunk, s->rb_start / rb_nbeams);
+        long chunk_hi = min((fpga_seq_end - 1) / seq_per_chunk, (s->rb_assembled - 1) / rb_nbeams);
+
+        for (long t = chunk_lo; t <= chunk_hi; t++) {
+            long frame_id = t * rb_nbeams + ibeam;
+            if ((frame_id < s->rb_start) || (frame_id >= s->rb_assembled))
+                continue;
+            const shared_ptr<AssembledFrame> &frame = s->frame_ringbuf[frame_id % rb_size];
+            xassert(frame && (frame->time_chunk_index == t) && (frame->beam_id == beam_id));
+            frames.push_back(frame);
+        }
+    }
+
+    for (const auto &frame : frames) {
+        if (context->IsCancelled())
+            return;
+
+        Array<void> so_arr, data_arr;
+        {
+            std::lock_guard<std::mutex> guard(frame->mutex);
+            so_arr   = frame->scales_offsets;
+            data_arr = frame->data;
+        }
+
+        // Reaped (memory pressure, or already written to the SSD by WriteFiles
+        // or a stream): omitted, like a frame that left the ring.
+        if (data_arr.size == 0)
+            continue;
+
+        xassert(so_arr.is_fully_contiguous() && data_arr.is_fully_contiguous());
+
+        fs::ReadFramesResponse response;
+        response.set_time_chunk_index(frame->time_chunk_index);
+        response.set_nfreq(frame->nfreq);
+        response.set_ntime(frame->ntime);
+        response.set_scales_offsets(so_arr.data, so_arr.nbytes());
+        response.set_data(data_arr.data, data_arr.nbytes());
+
+        // Blocking I/O, outside every lock. Our Array copies keep the slab alive meanwhile.
+        if (!writer->Write(response))
+            return;   // client closed the stream
+    }
+}
+
+grpc::Status FrbRpcService::ReadFrames(
+    grpc::ServerContext* context,
+    const fs::ReadFramesRequest* request,
+    grpc::ServerWriter<fs::ReadFramesResponse>* writer)
+{
+    try {
+        _check_protocol_version(request->protocol_version(), "ReadFrames");
+        _ReadFrames(context, request, writer);
+        return grpc::Status::OK;
+    } catch (const std::exception &e) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, e.what());
+    } catch (...) {
+        return grpc::Status(grpc::StatusCode::INTERNAL, "Unknown error in ReadFrames");
     }
 }
 

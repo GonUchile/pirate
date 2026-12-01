@@ -25,6 +25,10 @@ Goals of the network test:
 
  - test disconnect/reconnect logic and "missing" clients.
 
+ - test ReadFrames: in-memory copies of frames from the ring buffer return
+     every frame that is assembled and in the ringbuf, nothing beyond
+     rb_assembled, and byte-exact contents.
+
  - test WriteFiles "future writes": requests extending past the current
      processing threshold (rb_streamed) return the promised filenames
      immediately, every promised file is written EXACTLY once (delivered
@@ -218,6 +222,8 @@ class NetworkTester:
         self.unsafe_written_set     = None
         self.unsafe_not_written_set = None
         self.filename_meta          = None
+        self.read_results           = None
+        self.write_requested        = None
 
     def __enter__(self):
         os.makedirs(self.ssd_dir, exist_ok=True)
@@ -263,6 +269,7 @@ class NetworkTester:
         self._drain_filesub()
         self._print_summary()
         self._verify_files()
+        self._verify_reads()
 
     # ---- Private builders ----
 
@@ -429,6 +436,15 @@ class NetworkTester:
         # Per-filename (chunk_idx, beam_id) for the readback verification.
         self.filename_meta = {}
 
+        # (beam_id, chunk_idx, data, scales_offsets-as-uint8) of every frame
+        # returned by read_frames, verified after the send loop (_verify_reads).
+        self.read_results = []
+
+        # (beam_id, chunk_idx) of every frame ever requested by write_files. Once
+        # such a frame is on the SSD, the FileWriter frees its memory, so
+        # read_frames may legitimately omit it.
+        self.write_requested = set()
+
         # Highest chunk index over all returned (scheduled) filenames; the
         # flush tail (_flush_promises) must push processing past it so that
         # every promised future file actually gets written. -1 = none yet.
@@ -519,6 +535,10 @@ class NetworkTester:
             # Issue rpc write with 1% probability.
             if random.random() < 0.01:
                 self._maybe_issue_write(iouter)
+
+            # Issue rpc read with 1% probability.
+            if random.random() < 0.01:
+                self._maybe_issue_read(iouter)
 
     def _maybe_issue_write(self, iouter):
         """Issue one randomized write_files request, if any chunk is requestable.
@@ -620,6 +640,7 @@ class NetworkTester:
                 fn = _acq_filename(acqdir, b, c)
                 expanded[fn] = c
                 self.filename_meta[fn] = (c, b)
+                self.write_requested.add((b, c))
 
         # write_files takes an fpga-seq range (half-open). Convert our inclusive
         # chunk range [chunk_min, chunk_max] to [chunk_min*spc, (chunk_max+1)*spc),
@@ -694,6 +715,86 @@ class NetworkTester:
         if returned:
             self.max_promised_chunk = max(self.max_promised_chunk,
                                           max(expanded[fn] for fn in returned))
+
+    def _maybe_issue_read(self, iouter):
+        """Issue one randomized read_frames request, and check which frames come back.
+
+        The returned frames are stored and byte-compared in _verify_reads(), once the
+        minichunk statuses are terminal. This test runs no reaper (dummy-mode allocator),
+        so every requested frame that is assembled at the S0 snapshot, still in the
+        ringbuf at server time (see _maybe_issue_write for the rb_start bound), and
+        never requested by write_files (see self.write_requested) must be returned.
+        Nothing at or above rb_assembled at S1 may be.
+        """
+        p = self.p
+        nbeams = p['nbeams']
+        spc = p['time_samples_per_chunk'] * self.xmd.seq_per_frb_time_sample
+
+        s0 = self.rpc_client.get_status()   # "S0" (pre-request snapshot)
+
+        # Before the first frame arrives, every call fails with "not yet established
+        # an initial fpga chunk": nothing to read this turn.
+        if s0.rb_end == 0:
+            return
+
+        # Occasionally check argument validation.
+        if random.random() < 0.05:
+            self._check_read_frames_rejection(iouter)
+
+        rb_size = p['ringbuf_nchunks'] * nbeams
+        max_wpos = int(np.max(self.wpos))
+        rb_end_upper = s0.rb_end
+        if max_wpos > 0:
+            rb_end_upper = max(s0.rb_end, ((max_wpos - 1) // self.mpc - 1) * nbeams)
+        rb_start_upper = max(s0.rb_start, max(0, rb_end_upper - rb_size))
+
+        # Random beam, and 1-4 chunks around the ringbuf, widened past both ends
+        # (frames that left the ringbuf, or are not yet assembled, are omitted).
+        b_idx = random.randrange(nbeams)
+        beam_id = p['base_beam_id'] + b_idx
+        lower = max(0, s0.rb_start // nbeams - 2)
+        upper = max(lower, s0.rb_assembled // nbeams + 2)
+        chunk_min = random.randint(lower, upper)
+        chunk_max = random.randint(chunk_min, min(upper, chunk_min + 3))
+
+        frames = self.rpc_client.read_frames(beam_id, chunk_min * spc, (chunk_max + 1) * spc)
+        s1 = self.rpc_client.get_status()   # "S1" (post-request snapshot)
+
+        chunks = [fr.time_chunk_index for fr in frames]
+        assert chunks == sorted(set(chunks)), \
+            f"read_frames at iouter={iouter}: chunks not ascending/unique: {chunks}"
+
+        for fr in frames:
+            c = fr.time_chunk_index
+            frame_id = c * nbeams + b_idx
+            assert chunk_min <= c <= chunk_max, \
+                f"read_frames at iouter={iouter}: chunk {c} outside [{chunk_min}, {chunk_max}]"
+            assert s0.rb_start <= frame_id < s1.rb_assembled, \
+                f"read_frames at iouter={iouter}: frame_id {frame_id} outside " \
+                f"[{s0.rb_start}, {s1.rb_assembled})"
+            assert (fr.beam_id, fr.nfreq, fr.ntime) == (beam_id, p['total_nfreq'], p['time_samples_per_chunk'])
+            self.read_results.append((beam_id, c, fr.data.copy(), fr.scales_offsets.view(np.uint8).copy()))
+
+        for c in range(chunk_min, chunk_max + 1):
+            frame_id = c * nbeams + b_idx
+            if (rb_start_upper <= frame_id < s0.rb_assembled) and ((beam_id, c) not in self.write_requested):
+                assert c in chunks, \
+                    f"read_frames at iouter={iouter}: missing guaranteed chunk {c} (beam {beam_id}), " \
+                    f"returned={chunks}, rb_start_upper={rb_start_upper}, rb_assembled(S0)={s0.rb_assembled}"
+
+    def _check_read_frames_rejection(self, iouter):
+        """Check that read_frames rejects an empty fpga range and an unknown beam_id."""
+        p = self.p
+        for beam_id, seq0, seq1, msg in [
+            (p['base_beam_id'], 10, 10, "invalid fpga_seq range"),
+            (p['base_beam_id'] + p['nbeams'], 0, 1, "unknown beam_id"),
+        ]:
+            try:
+                self.rpc_client.read_frames(beam_id, seq0, seq1)
+            except grpc.RpcError as e:
+                assert msg in e.details(), e.details()
+            else:
+                raise RuntimeError(f"read_frames({beam_id}, {seq0}, {seq1}) unexpectedly succeeded (iouter={iouter})")
 
     def _check_duplicate_beam_rejection(self, iouter, selected_beams, chunk_min, chunk_max):
         """Check that write_files with a duplicated beam_id fails.
@@ -897,6 +998,22 @@ class NetworkTester:
                 f"actual=0x{actual_so[first]:02x}, "
                 f"expected=0x{expected_so[first]:02x}"
             )
+
+    def _verify_reads(self):
+        """Byte-compare every frame returned by read_frames with the expected contents.
+
+        Same reconstruction as _verify_one_file(); minichunk statuses are terminal
+        after _post_loop_sync.
+        """
+        for beam_id, chunk_idx, data, so in self.read_results:
+            expected_data, expected_so = self._compute_expected_data(chunk_idx, beam_id)
+            assert np.array_equal(data, expected_data), \
+                f"read_frames data mismatch (chunk={chunk_idx}, beam={beam_id}): " \
+                f"{np.count_nonzero(data != expected_data)} mismatching bytes"
+            assert np.array_equal(so, expected_so), \
+                f"read_frames scales_offsets mismatch (chunk={chunk_idx}, beam={beam_id}): " \
+                f"{np.count_nonzero(so != expected_so)} mismatching bytes"
+        atomic_print(f"    read_frames: {len(self.read_results)} frames verified")
 
     def _compute_expected_data(self, chunk_idx, beam_id):
         """Reconstruct the byte-exact contents of a written frame file.
