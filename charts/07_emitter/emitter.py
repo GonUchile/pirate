@@ -142,6 +142,10 @@ def prepare(w, beams, c, segments, n_data, total, shm_data, shm_so, tasks, done)
     if fill is not None:                             # [n, nch, T/2] -> [n, nmc, nch, 128]
         fill = np.ascontiguousarray(fill.reshape(len(fill), nch, nmc, 128).transpose(0, 2, 1, 3))
     so_base_t = np.ascontiguousarray(so_base.transpose(1, 0, 2))             # [nmc, nch, 2]
+    # The fill blocks are always quantized with qz.fixed() and never masked, so they need the fixed scales
+    # (offset 0.125 sigma) even in per_channel mode: with offset 0 every sample would be biased by -0.125 sigma
+    # and the beam would be about -18 sigma after summing the 21504 channels.
+    so_fill_t = np.ascontiguousarray(qz.base_scales(nch, T, False).transpose(1, 0, 2))
     pool = noise_8bit(T, nch, seed=99 + w) if c.get("precomputed_noise", True) else None
     readers = {b: BeamReader(segments[b], nch, seed=1000 + b, pool=pool, beam=b) for b in beams if b < n_data}
     buf = np.empty((T, nch), np.uint8)
@@ -161,7 +165,7 @@ def prepare(w, beams, c, segments, n_data, total, shm_data, shm_so, tasks, done)
                 blk, s = fill[(ichunk + b) % len(fill)], (b * 2687) % nch          # channels rotated by beam
                 data[slot, :, b, :nch - s] = blk[..., s:, :]
                 data[slot, :, b, nch - s:] = blk[..., :s, :]
-                so[slot, :, b] = so_base_t
+                so[slot, :, b] = so_fill_t
                 continue
             readers[b].block(ichunk * T, T, buf)
             g = buf

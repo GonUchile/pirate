@@ -49,8 +49,8 @@ behind. At the end: `OUT/summary.md`. Environment variables of the launcher are 
 
 ## Rules and parameters
 
-- **Grouper:** sends events with S/N ≥ `GROUPER_T` (7), up to 4 per beam and 1024 per chunk.
-- **FETCH:** classifies events with S/N ≥ `SNR_FETCH` (7), up to 16 per chunk, the highest S/N first. Frequency-time
+- **Grouper:** sends events with S/N ≥ `GROUPER_T` (7.5; with 256 beams, 7 gives about 1900 noise events per hour), up to 4 per beam and 1024 per chunk.
+- **FETCH:** classifies events with S/N ≥ `SNR_FETCH` (7.5), up to 16 per chunk, the highest S/N first. Frequency-time
   from pirate's raw ring (requested with `WriteFiles`), DM-time cut from the map window saved by the grouper (written
   when the next chunk finishes, so FETCH waits ~1 chunk).
 - **Baseband flag:** p_frb ≥ `CUT` (0.2171, 95 % recall of T11c), DM ≤ `DM_BB` (1000), S/N ≥ 7; one flag per burst.

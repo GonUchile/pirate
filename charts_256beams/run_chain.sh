@@ -10,8 +10,8 @@
 #   MODE=local ./run_chain.sh OUT                              # validation with the test emitter on this machine
 # Optional variables:
 #   DURATION      seconds of running once data arrive (default 600)
-#   GROUPER_T     minimum S/N of the events the grouper sends (default 7)
-#   SNR_FETCH     minimum S/N to classify with FETCH (default 7)
+#   GROUPER_T     minimum S/N of the events the grouper sends (default 7.5: with 256 beams, 7 gives ~1900 noise events/h)
+#   SNR_FETCH     minimum S/N to classify with FETCH (default 7.5)
 #   CUT           minimum p_frb for the baseband flag (default 0.2171 = 95 % recall of T11c)
 #   DM_BB         maximum DM for the baseband flag (default 1000)
 #   BUFFER_S      seconds of the X-node baseband ring buffer (default 39.7, V1 estimate)
@@ -112,9 +112,9 @@ start sifter "$PYPIR" "$HERE/sifter/baseband_sifter.py" --listen 127.0.0.1:7500 
     --cut "${CUT:-0.2171}" --dm-max-baseband "${DM_BB:-1000}" --buffer-s "${BUFFER_S:-39.7}"
 wait_for "$OUT/sifter.log" "listening" 60 || exit 1
 start fetch_stage "$PYPIR" "$HERE/fetch/fetch_stage.py" --listen 127.0.0.1:7600 --sifter 127.0.0.1:7500 \
-    --pirate 127.0.0.1:6000 --model 127.0.0.1:7650 --windows "$OUT/windows" --out "$OUT" --snr-min "${SNR_FETCH:-7}"
+    --pirate 127.0.0.1:6000 --model 127.0.0.1:7650 --windows "$OUT/windows" --out "$OUT" --snr-min "${SNR_FETCH:-7.5}"
 wait_for "$OUT/fetch_stage.log" "listening" 60 || exit 1
-start grouper "$PYPIR" "$HERE/grouper/grouper_v2.py" 127.0.0.1:7000 -s 127.0.0.1:7600 -t "${GROUPER_T:-7}" \
+start grouper "$PYPIR" "$HERE/grouper/grouper_v2.py" 127.0.0.1:7000 -s 127.0.0.1:7600 -t "${GROUPER_T:-7.5}" \
     --k-total 1024 --profile --sifter-timeout 10 --out "$OUT/windows" --log-all "$OUT/all_events.log"
 sleep 3
 start server "$PIRATE" run server "$OUT/server_256b.yml" "$OUT/$(basename "$DD")"
