@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-SRC, LIB = HERE / "group_bursts.c", HERE / "group_bursts.so"
+SRC, LIB = HERE / "group_bursts.c", HERE / "libgroup_bursts.so"  # not group_bursts.so: it would shadow group_bursts.py on import
 EMPTY = (np.zeros(0, np.int64), np.zeros(0), np.zeros(0))
 _lib = None
 

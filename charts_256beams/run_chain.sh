@@ -123,7 +123,7 @@ log "server ready"
 
 if [ "$MODE" = "local" ]; then
     log "test emitter starting (256 beams: 1 beam with .fil files, 255 with noise; data in $CHARTS_SET_DIR)"
-    "$PYPIR" "$CHARTS/07_emitter/emitter.py" --config "$HERE/configs/emitter_256b_local.yml" --out "$OUT" \
+    "$PYPIR" "$CHARTS/07_emitter/emitter.py" --config "${EMITTER_CONFIG:-$HERE/configs/emitter_256b_local.yml}" --out "$OUT" \
         --limit "${LIMIT:-2}" > "$OUT/emitter.out" 2>&1 &
     EMITTER=$!
 fi
