@@ -5,8 +5,10 @@
 
 It acts as the sifter for the grouper (same FrbSifter gRPC service) and as the grouper for the real sifter. Per message:
   1. Chooses the events to classify: S/N >= --snr-min, the --max-per-block of highest S/N.
-  2. Asks pirate for the raw data of those beams (WriteFiles RPC → .asdf frames in nfs_dir, which is in /dev/shm)
-     and waits for the notification that they are written.
+  2. Gets the raw data (int4 + scale/offset frames) of those beams from pirate's ring buffer. --raw read copies them
+     over gRPC with the ReadFrames RPC; --raw write uses WriteFiles (.asdf files in nfs_dir, in /dev/shm); --raw auto
+     (default) uses ReadFrames when the pirate build has it, and WriteFiles otherwise. Frames already obtained for an earlier message are taken from
+     FrameCache instead of being requested again.
   3. Builds the two FETCH images as in training (tests T11b/T11c, see the thesis repository 06_fetch):
        frequency-time 256 × 256 from the raw data (decimation max(1, width/2), 256 samples from the arrival at the
        reference frequency following each channel's delay, 21 504 channels averaged to 256, from high to low frequency);
@@ -71,6 +73,8 @@ class Band:
         self.dt_s = int(xmd["dt_ns_per_seq"]) * self.spfts * 1e-9
         self.unix0 = int(xmd["unix_ns_at_seq_0"]) * 1e-9
         self.dt_ns_seq = int(xmd["dt_ns_per_seq"])
+        self.nbeams = len(xmd["beam_ids"])                    # frame_id = time_chunk_index * nbeams + beam index
+        self.beam_index = {int(b): i for i, b in enumerate(xmd["beam_ids"])}
         f_desc = f[::-1]                                       # order of the training .fil files
         self.df2_desc = f_desc ** -2 - f_desc[0] ** -2
         # pirate timestamps the event at the bottom edge of the band; it is referred to the highest channel
@@ -200,6 +204,53 @@ class Files:
             return {n: self.ready.pop(n, "timeout") for n in names}
 
 
+class FrameCache:
+    """Raw frames already obtained from pirate, by (beam_id, time_chunk_index), kept while they are still in its ring.
+
+    Consecutive messages often need overlapping chunks of the same beam, so each frame is obtained only once. With
+    --raw write this is also needed for correctness: pirate writes each frame to disk only once and turns later
+    requests into hard links to the first file, which this stage has already deleted, so a repeated request fails
+    ("create_hard_link"). max_bytes is a safety limit: in that mode, if it forces out a frame that is still in the
+    ring, a later request for it may fail and its events stay unclassified."""
+
+    def __init__(self, max_bytes):
+        self.frames, self.nbytes, self.max_bytes = {}, 0, max_bytes
+
+    @staticmethod
+    def _size(fr):
+        return np.asarray(fr.data).nbytes + np.asarray(fr.scales_offsets).nbytes
+
+    def get(self, beam, t):
+        return self.frames.get((beam, t))
+
+    def put(self, fr):
+        key = (int(fr.beam_id), int(fr.time_chunk_index))
+        if key not in self.frames:
+            self.frames[key] = fr
+            self.nbytes += self._size(fr)
+        while self.nbytes > self.max_bytes and len(self.frames) > 1:
+            self._drop(min(self.frames, key=lambda k: k[1]))
+
+    def drop_before(self, t_min):
+        """Forgets the frames of chunks < t_min (they have left pirate's ring)."""
+        for k in [k for k in self.frames if k[1] < t_min]:
+            self._drop(k)
+
+    def _drop(self, k):
+        self.nbytes -= self._size(self.frames.pop(k))
+
+
+def chunk_runs(chunks):
+    """Sorted chunk indices → list of (first, last) runs of consecutive chunks."""
+    runs = []
+    for t in chunks:
+        if runs and t == runs[-1][1] + 1:
+            runs[-1][1] = t
+        else:
+            runs.append([t, t])
+    return [tuple(r) for r in runs]
+
+
 class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
     def __init__(self, a):
         self.a = a
@@ -209,6 +260,7 @@ class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
         self.pirate = None
         self.files = None
         self.windows = Windows(a.windows)
+        self.cache = FrameCache(int(a.cache_gb * 2**30))
         if a.images == "gpu":
             import cupy
             self.xp = cupy
@@ -242,7 +294,11 @@ class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
         if self.pirate is None:
             self.pirate = FrbSearchClient(self.a.pirate)
             self.nfs = Path(self.pirate.config.nfs_dir)
-            self.files = Files(self.pirate)
+            self.raw_mode = self.a.raw
+            if self.raw_mode == "auto":
+                self.raw_mode = "read" if hasattr(self.pirate, "read_frames") else "write"
+            self.files = Files(self.pirate) if self.raw_mode == "write" else None
+            print(f"fetch_stage: raw frames via {'ReadFrames' if self.raw_mode == 'read' else 'WriteFiles'}", flush=True)
 
     def _work(self):
         while True:
@@ -265,38 +321,26 @@ class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
         self._connect_pirate()
         times = {}
         t0 = time.perf_counter()
-        # raw data: one WriteFiles per beam, with the union of the ranges of its events
+        # raw data: per beam, the union of the ranges of its events; one WriteFiles per run of chunks not in the cache
         per_beam = {}
         for i in cand:
             a_, b_ = sample_range(self.band, evs[i])
             lo, hi = per_beam.get(evs[i].beam_id, (a_, b_))
             per_beam[evs[i].beam_id] = (min(lo, a_), max(hi, b_))
-        requests = {}
         st = self.pirate.get_status()
         nt_chunk = int(self.pirate.config.time_samples_per_chunk)
-        for beam, (a_, b_) in per_beam.items():
-            acq = f"fetch/c{msg.chunk_fpga_start}_b{beam}"
-            names = self.pirate.write_files([int(beam)], int(a_ * self.band.spfts), int(b_ * self.band.spfts), acq)
-            requests[beam] = (acq, names)
-            print(f"fetch_stage: request beam {beam}: chunks {a_ // nt_chunk}–{(b_ - 1) // nt_chunk} → {len(names)} files; "
-                  f"ring start={st.rb_start} reaped={st.rb_reaped} processed={st.rb_processed} "
-                  f"assembled={st.rb_assembled} end={st.rb_end}", flush=True)
-        everything = [n for _, ns in requests.values() for n in ns]
-        status = self.files.wait(everything, self.a.timeout_raw)
+        self.cache.drop_before(st.rb_start // self.band.nbeams)
+        chunks_per_beam = {b: list(range(a_ // nt_chunk, (b_ - 1) // nt_chunk + 1)) for b, (a_, b_) in per_beam.items()}
+        get_raw = self._raw_via_read if self.raw_mode == "read" else self._raw_via_files
+        reason_beam = get_raw(msg, chunks_per_beam, nt_chunk, st)
         times["ms_raw"] = 1e3 * (time.perf_counter() - t0)
         # map window (the grouper writes it when the next chunk finishes)
         z = self.windows.find(int(msg.chunk_fpga_start), self.a.timeout_windows)
         t1 = time.perf_counter()
-        ft, dt, ok, reason, reason_beam = [], [], [], {}, {}
+        ft, dt, ok, reason = [], [], [], {}
         frames_per_beam, loaded = {}, {}
-        for beam, (acq, names) in requests.items():
-            good = [n for n in names if status.get(n) == ""]
-            frames_per_beam[beam] = [AssembledFrame.from_asdf(str(self.nfs / n)) for n in good]
-            if len(good) < len(names):
-                errors = sorted({str(status.get(n))[:80] for n in names if status.get(n) != ""})
-                reason_beam[beam] = f"{len(names) - len(good)} of {len(names)} frames missing"
-                print(f"fetch_stage: beam {beam}: {reason_beam[beam]}; errors: {errors}; "
-                      f"missing: {[n for n in names if status.get(n) != ''][:3]}", flush=True)
+        for beam, chunks in chunks_per_beam.items():
+            frames_per_beam[beam] = [fr for fr in (self.cache.get(int(beam), t) for t in chunks) if fr is not None]
         for i in cand:
             e = evs[i]
             if e.beam_id in reason_beam:                            # incomplete: the image would have gaps
@@ -322,8 +366,6 @@ class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
             self.xp.get_default_memory_pool().free_all_blocks()
         if z is not None:
             z.close()
-        for acq, _ in requests.values():                             # the frames are in memory now: delete them
-            shutil.rmtree(self.nfs / acq, ignore_errors=True)
         times["ms_images"] = 1e3 * (time.perf_counter() - t1)
         prob = {}
         if ok:
@@ -336,6 +378,71 @@ class Stage(frb_sifter_pb2_grpc.FrbSifterServicer):
         reasons = {i: reason.get(i, "") for i in cand if i not in prob}
         reasons.update({i: "below snr-min or beyond the maximum per block" for i in range(len(evs)) if i not in cand})
         self._forward(msg, prob, t_rx, times, reasons)
+
+    def _raw_via_read(self, msg, chunks_per_beam, nt_chunk, st):
+        """Puts in the cache the frames of chunks_per_beam that are missing, with ReadFrames.
+
+        ReadFrames only returns frames that are already assembled. Chunks that are still in the future are requested
+        again until they arrive or --timeout-raw expires; chunks that already left the ring are simply absent (the
+        image gets zeros there). Returns {beam: reason} for the beams whose image would be incomplete."""
+        spc = nt_chunk * self.band.spfts
+        t_lim = time.time() + self.a.timeout_raw
+        reason_beam = {}
+        for beam, chunks in chunks_per_beam.items():
+            ib = self.band.beam_index[int(beam)]
+            pending = [t for t in chunks if self.cache.get(int(beam), t) is None]
+            n_req, n_got = len(pending), 0
+            while pending:
+                for t0_, t1_ in chunk_runs(pending):
+                    for fr in self.pirate.read_frames(int(beam), t0_ * spc, (t1_ + 1) * spc):
+                        self.cache.put(fr)
+                        n_got += 1
+                pending = [t for t in pending if self.cache.get(int(beam), t) is None]
+                if not pending:
+                    break
+                st = self.pirate.get_status()
+                future = [t for t in pending if t * self.band.nbeams + ib >= st.rb_assembled]
+                if not future or time.time() > t_lim:
+                    if future:
+                        reason_beam[beam] = f"{len(future)} of {len(chunks)} frames not assembled before the timeout"
+                    break
+                pending = future
+                time.sleep(0.05)
+            print(f"fetch_stage: beam {beam}: chunks {chunks[0]}–{chunks[-1]}, {len(chunks) - n_req} in cache, "
+                  f"{n_got} read; ring start={st.rb_start} assembled={st.rb_assembled} end={st.rb_end}", flush=True)
+        return reason_beam
+
+    def _raw_via_files(self, msg, chunks_per_beam, nt_chunk, st):
+        """Same as _raw_via_read, with WriteFiles (.asdf files in nfs_dir, deleted once read)."""
+        requests = {}                                               # acq → (beam, file names)
+        for beam, chunks in chunks_per_beam.items():
+            missing = [t for t in chunks if self.cache.get(int(beam), t) is None]
+            for t0_, t1_ in chunk_runs(missing):
+                acq = f"fetch/c{msg.chunk_fpga_start}_b{beam}_t{t0_}"
+                seq0, seq1 = t0_ * nt_chunk * self.band.spfts, (t1_ + 1) * nt_chunk * self.band.spfts
+                requests[acq] = (beam, self.pirate.write_files([int(beam)], int(seq0), int(seq1), acq))
+            print(f"fetch_stage: beam {beam}: chunks {chunks[0]}–{chunks[-1]}, {len(chunks) - len(missing)} in cache, "
+                  f"{len(missing)} requested; ring start={st.rb_start} processed={st.rb_processed} end={st.rb_end}",
+                  flush=True)
+        status = self.files.wait([n for _, ns in requests.values() for n in ns], self.a.timeout_raw)
+        # Chunks that already left the ring are simply not in the WriteFiles answer (the image gets zeros there); only
+        # files that pirate promised and did not deliver make the image incomplete.
+        n_req, n_bad, reason_beam = {}, {}, {}
+        for acq, (beam, names) in requests.items():
+            good = [n for n in names if status.get(n) == ""]
+            for n in good:
+                self.cache.put(AssembledFrame.from_asdf(str(self.nfs / n)))
+            n_req[beam] = n_req.get(beam, 0) + len(names)
+            n_bad[beam] = n_bad.get(beam, 0) + len(names) - len(good)
+            if len(good) < len(names):
+                errors = sorted({str(status.get(n))[:80] for n in names if status.get(n) != ""})
+                print(f"fetch_stage: beam {beam}: {len(names) - len(good)} of {len(names)} frames missing; "
+                      f"errors: {errors}; missing: {[n for n in names if status.get(n) != ''][:3]}", flush=True)
+            shutil.rmtree(self.nfs / acq, ignore_errors=True)       # the frames are in FrameCache now
+        for beam in chunks_per_beam:
+            if n_bad.get(beam):
+                reason_beam[beam] = f"{n_bad[beam]} of {n_req[beam]} frames missing"
+        return reason_beam
 
     def _forward(self, msg, prob, t_rx, times, reasons):
         evs = list(msg.events)
@@ -373,7 +480,12 @@ def main():
     ap.add_argument("--max-per-block", type=int, default=16, help="maximum events classified per block")
     ap.add_argument("--images", choices=("gpu", "cpu"), default="gpu",
                     help="where to build the frequency-time: gpu (cupy, tens of ms) or cpu (numpy, 1-4 s for wide pulses)")
+    ap.add_argument("--raw", choices=("auto", "read", "write"), default="auto",
+                    help="how to get the raw frames: read (ReadFrames RPC, in memory), write (WriteFiles, .asdf in "
+                         "/dev/shm) or auto (read if the pirate build has ReadFrames)")
     ap.add_argument("--timeout-raw", type=float, default=15.0)
+    ap.add_argument("--cache-gb", type=float, default=8.0,
+                    help="memory limit of the cache of raw frames already read (one frame ≈ 22 MB at 21504 channels)")
     ap.add_argument("--timeout-windows", type=float, default=8.0)
     ap.add_argument("--sifter-timeout", type=float, default=10.0)
     a = ap.parse_args()
