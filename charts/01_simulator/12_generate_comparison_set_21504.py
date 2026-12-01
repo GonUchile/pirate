@@ -95,7 +95,8 @@ TSAMP = G.TSAMP
 
 
 def model_t_top(dm, idx, t_top_501_6):
-    """model() of 07_ uses t_top = arrival at the highest channel (FREQS[-1] = 501.745 MHz)."""
+    """model() of 07_ uses t_top = arrival at the highest channel (FREQS[-1]: 501.4453 MHz on the real grid,
+    501.745 MHz on legacy)."""
     return t_top_501_6 + float(G.delay_s(dm, idx, FREQS[-1]) - G.delay_s(dm, idx, F_REF_TOP))
 
 
