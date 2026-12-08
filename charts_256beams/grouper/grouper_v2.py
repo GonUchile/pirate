@@ -53,6 +53,7 @@ sys.path.insert(0, str(CHARTS / "08_server" / "grouper"))
 sys.path.insert(0, str(CHARTS))
 from grouper_testbench import VDM, PATCH, writer      # noqa: E402  (shared with v0/v1)
 from group_bursts import EMPTY, group_c, group_python  # noqa: E402
+from group_track import DelayedTrackGrouper           # noqa: E402
 import constants                                       # noqa: E402
 
 THREADS = 256                 # threads per block of the peak kernel (each block falls within a single beam)
@@ -186,16 +187,20 @@ def decode_v0(v0key, nt_per_tree):
     return v0_max, v0_tree, rem // nt, rem % nt
 
 
-def delay_edge_to_top(cfg_yaml, f_top_mhz):
-    """Seconds per unit DM between the bottom edge of the band and f_top_mhz (the t_top reference)."""
+def band_delay(cfg_yaml):
+    """(f_lo, f_hi, seconds of dispersion delay per unit DM between the two edges of the band), from pirate's config."""
     import pirate_frb as pf
     import tempfile
     with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
         f.write(cfg_yaml)
     cfg = pf.DedispersionConfig.from_yaml(f.name)
     Path(f.name).unlink()
-    f_lo, f_hi = cfg.zone_freq_edges[0], cfg.zone_freq_edges[-1]
-    s_per_dm_band = cfg.time_sample_ms * 1e-3 / cfg.dm_per_unit_delay()
+    return cfg.zone_freq_edges[0], cfg.zone_freq_edges[-1], cfg.time_sample_ms * 1e-3 / cfg.dm_per_unit_delay()
+
+
+def delay_edge_to_top(cfg_yaml, f_top_mhz):
+    """Seconds per unit DM between the bottom edge of the band and f_top_mhz (the t_top reference)."""
+    f_lo, f_hi, s_per_dm_band = band_delay(cfg_yaml)
     return s_per_dm_band * (f_lo ** -2 - f_top_mhz ** -2) / (f_lo ** -2 - f_hi ** -2)
 
 
@@ -254,7 +259,8 @@ def run(grouper, sifter, a):
             pirate_yaml=grouper.dedispersion_config_yaml_string,
             xengine_yaml=grouper.xengine_metadata_yaml_string,
             dedispersion_plan_yaml=grouper.dedispersion_plan_yaml_string,
-            grouper_yaml={"grouper_testbench": "v2", "cell_threshold": a.cell_threshold, "tol_t": a.tol_t, "k": a.k},
+            grouper_yaml={"grouper_testbench": "v2", "cell_threshold": a.cell_threshold, "tol_t": a.tol_t, "k": a.k,
+                          "group_mode": a.group_mode, "track_tol": a.track_tol, "track_eps": a.track_eps},
             search_ip_addr=grouper.search_ip_addr)
 
     a.out.mkdir(parents=True, exist_ok=True)
@@ -317,6 +323,85 @@ def run(grouper, sifter, a):
         wqueue.put((f"chunk_{ichunk_ev:06d}.npz", data))
         clock.mark("queue_wait")
 
+    def cut_patches(idx, ht, hb, hd, hi):
+        """Token patches (2*PATCH x 2*PATCH around each candidate) of the CURRENT chunk: call before the next chunk
+        overwrites `tokens`."""
+        patches = []
+        for i in idx:
+            tk = tokens[int(ht[i])]
+            ndm, nt = tk.shape[1], tk.shape[2]
+            p = cp.zeros((2 * PATCH, 2 * PATCH), dtype=cp.uint32)
+            a0, a1 = max(0, hd[i] - PATCH), min(ndm, hd[i] + PATCH)
+            b0, b1 = max(0, hi[i] - PATCH), min(nt, hi[i] + PATCH)
+            p[a0 - (hd[i] - PATCH):a1 - (hd[i] - PATCH), b0 - (hi[i] - PATCH):b1 - (hi[i] - PATCH)] = tk[hb[i], a0:a1, b0:b1]
+            patches.append(p)
+        return cp.asnumpy(cp.stack(patches)) if patches else np.zeros((0, 2 * PATCH, 2 * PATCH), np.uint32)
+
+    # --group-mode track: candidates with S/N > threshold are kept for 3 chunks and chunk c-1 is decided (sent to the
+    # sifter, windows saved) when chunk c is done. See group_track.DelayedTrackGrouper.
+    tracker = None
+    if a.group_mode == "track":
+        tracker = DelayedTrackGrouper(band_delay(grouper.dedispersion_config_yaml_string)[2], a.track_tol, a.track_eps)
+
+    def track_record(ichunk, ev0, v0_max, cand_arrays):
+        """Record of one chunk for DelayedTrackGrouper: its candidates with S/N > threshold and what emit_track() needs."""
+        rec = {"chunk": {"fpga_start": int(ev0.chunk_fpga_start), "fpga_end": int(ev0.chunk_fpga_end), "v0_max": v0_max,
+                         "steady": ichunk >= grouper.full_steady_ichunk}}
+        if cand_arrays is None:
+            sel, evc = np.zeros(0, int), None
+        else:
+            evc, hb, ht, hd, hi, snr = cand_arrays
+            sel = np.flatnonzero(snr > a.threshold)
+        col = (lambda x: np.asarray(x)[sel]) if evc is not None else (lambda x: np.zeros(0))
+        if evc is not None:
+            rec.update(fpga_timestamp=col(evc.fpga_timestamps), dm=col(evc.dms), snr=snr[sel], width_ms=col(evc.widths_ms),
+                       beam=col(evc.beam_ids), sub_lo=col(evc.subband_freqs_lo_MHz), sub_hi=col(evc.subband_freqs_hi_MHz),
+                       tree_index=col(evc.tree_index), tree=ht[sel].astype(np.int32), ibeam=hb[sel], idm=hd[sel], itime=hi[sel],
+                       tok=cut_patches(sel, ht, hb, hd, hi) if not a.no_windows else None)
+        else:
+            rec.update({k: np.zeros(0) for k in ("fpga_timestamp", "dm", "snr", "width_ms", "beam", "sub_lo", "sub_hi",
+                                                  "tree_index", "tree", "ibeam", "idm", "itime")}, tok=None)
+            rec["beam"] = rec["beam"].astype(np.int64)
+        rec["t"] = rec["fpga_timestamp"] * s_seq
+        rec["w"] = rec["width_ms"] * 1e-3
+        return rec
+
+    def emit_track(c):
+        """Decides chunk c (DelayedTrackGrouper), sends its events to the sifter and saves their map windows.
+        The map ring must still hold chunks c-1..c+1, i.e. call when chunk c+1 is the current one."""
+        rec, sel = tracker.decide(c)
+        if rec is None:
+            return 0
+        ch = rec["chunk"]
+        if log_all and len(sel):
+            log_all.write(f"toy_sifter beamset={beam_set_id} fpga=[{ch['fpga_start']}:{ch['fpga_end']}] n_all={len(sel)}\n"
+                          + "\n".join(f"    beam_id={int(rec['beam'][i])}, dm={rec['dm'][i]:.4g}, "
+                                      f"fpga_timestamp={int(rec['fpga_timestamp'][i])}, width={rec['width_ms'][i]:.4g} ms, "
+                                      f"subband=[{rec['sub_lo'][i]:.4g},{rec['sub_hi'][i]:.4g}] MHz, snr={rec['snr'][i]:.4g}, "
+                                      f"tree_index={int(rec['tree_index'][i])}" for i in sel) + "\n")
+            log_all.flush()
+        per_beam, out = {}, []                       # --k per beam, then --k-total (sel is in descending S/N)
+        for i in sel:
+            b = int(rec["beam"][i])
+            if per_beam.get(b, 0) < a.k:
+                per_beam[b] = per_beam.get(b, 0) + 1
+                out.append(i)
+        out = np.asarray(out[:a.k_total], dtype=int)
+        ev = FrbSifterEvents(
+            beam_ids=rec["beam"][out], fpga_timestamps=rec["fpga_timestamp"][out], dms=rec["dm"][out], snrs=rec["snr"][out],
+            rfi_probs=np.zeros(len(out)), widths_ms=rec["width_ms"][out], subband_freqs_lo_MHz=rec["sub_lo"][out],
+            subband_freqs_hi_MHz=rec["sub_hi"][out], tree_index=rec["tree_index"][out],
+            chunk_fpga_start=ch["fpga_start"], chunk_fpga_end=ch["fpga_end"])
+        if sifter is not None:
+            sifter.send_events(beam_set_id=beam_set_id, events=ev, coarsegrain_snr=ch["v0_max"])
+        if len(out) and not a.no_windows:
+            save({"beam": rec["beam"][out], "fpga_timestamp": rec["fpga_timestamp"][out], "dm": rec["dm"][out],
+                  "snr": rec["snr"][out], "width_ms": rec["width_ms"][out], "tree": rec["tree"][out],
+                  "ibeam": rec["ibeam"][out], "idm": rec["idm"][out], "itime": rec["itime"][out],
+                  "ichunk": np.full(len(out), c, dtype=np.int64), "steady": np.full(len(out), ch["steady"]),
+                  "tok": rec["tok"][out]}, c)
+        return len(out)
+
     ichunk = -1
     try:
         for ichunk in itertools.count():
@@ -372,6 +457,7 @@ def run(grouper, sifter, a):
             clock.mark("v0_decode")
             n_cand = 0
             n_removed = 0
+            cand_arrays = None
 
             # v2 candidates: the max_cand highest-S/N per beam
             if cand:
@@ -389,6 +475,7 @@ def run(grouper, sifter, a):
                 evc = grouper.create_events(ichunk, ct, cb, cd, ci, cs, ck)
                 hb, ht, hd, hi = (cp.asnumpy(x) for x in (cb, ct, cd, ci))
                 snr = np.asarray(evc.snrs)
+                cand_arrays = (evc, hb, ht, hd, hi, snr)
                 t_top = np.asarray(evc.fpga_timestamps) * s_seq - np.asarray(evc.dms) * K
                 dms = np.asarray(evc.dms)
                 remove = np.zeros(len(snr), bool)
@@ -409,40 +496,49 @@ def run(grouper, sifter, a):
                     remove = coincidence_filter(snr > a.threshold)
                     n_removed = int(remove.sum())
                 clock.mark("v1_decode")
-                # per-burst grouping (t_top) within each beam, against what was already accepted
-                args_g = (hb, t_top, snr, remove, previous, a.tol_t, a.threshold, a.k)
-                if a.group == "python":
-                    everything, accepted, previous_n = group_python(*args_g)
-                else:
-                    everything, accepted, previous_n = group_c(*args_g)
-                if a.group == "verify":
-                    rp = group_python(*args_g)
-                    if rp[0] != everything or rp[1] != accepted or not all(np.array_equal(x, y) for x, y in zip(rp[2], previous_n)):
-                        group_diff += 1
-                        atomic_print(f"grouper_v2: ichunk={ichunk}: grouping in C and in Python DIFFER "
-                                     f"(all {len(everything)} vs {len(rp[0])}, accepted {len(accepted)} vs {len(rp[1])}; "
-                                     f"chunks with differences so far: {group_diff})")
-                previous = previous_n
-                if a.coincidence and a.coincidence_stage == "after" and everything:
-                    # on the grouped events: the RFI takes along the pieces it absorbed when grouping
-                    sel_c = np.zeros(len(snr), bool); sel_c[everything] = True
-                    q = coincidence_filter(sel_c)
-                    n_removed = int(q.sum())
-                    everything = [i for i in everything if not q[i]]          # in beam order and descending S/N
-                    accepted, per_beam = [], {}
-                    for i in everything:
-                        if per_beam.get(int(hb[i]), 0) < a.k:
-                            accepted.append(i)
-                            per_beam[int(hb[i])] = per_beam.get(int(hb[i]), 0) + 1
-                accepted = np.array(sorted(accepted, key=lambda i: -snr[i])[:a.k_total], dtype=int)
-                if log_all and everything:
-                    log_all.write(f"toy_sifter beamset={beam_set_id} fpga=[{ev0.chunk_fpga_start}:{ev0.chunk_fpga_end}] "
-                                  f"n_all={len(everything)}\n" + "\n".join(sifter_line(evc, i) for i in everything) + "\n")
-                    log_all.flush()                      # if the grouper is killed with SIGKILL, what was written stays
+                if a.group_mode == "v2":
+                    # per-burst grouping (t_top) within each beam, against what was already accepted
+                    args_g = (hb, t_top, snr, remove, previous, a.tol_t, a.threshold, a.k)
+                    if a.group == "python":
+                        everything, accepted, previous_n = group_python(*args_g)
+                    else:
+                        everything, accepted, previous_n = group_c(*args_g)
+                    if a.group == "verify":
+                        rp = group_python(*args_g)
+                        if rp[0] != everything or rp[1] != accepted or not all(np.array_equal(x, y) for x, y in zip(rp[2], previous_n)):
+                            group_diff += 1
+                            atomic_print(f"grouper_v2: ichunk={ichunk}: grouping in C and in Python DIFFER "
+                                         f"(all {len(everything)} vs {len(rp[0])}, accepted {len(accepted)} vs {len(rp[1])}; "
+                                         f"chunks with differences so far: {group_diff})")
+                    previous = previous_n
+                    if a.coincidence and a.coincidence_stage == "after" and everything:
+                        # on the grouped events: the RFI takes along the pieces it absorbed when grouping
+                        sel_c = np.zeros(len(snr), bool); sel_c[everything] = True
+                        q = coincidence_filter(sel_c)
+                        n_removed = int(q.sum())
+                        everything = [i for i in everything if not q[i]]          # in beam order and descending S/N
+                        accepted, per_beam = [], {}
+                        for i in everything:
+                            if per_beam.get(int(hb[i]), 0) < a.k:
+                                accepted.append(i)
+                                per_beam[int(hb[i])] = per_beam.get(int(hb[i]), 0) + 1
+                    accepted = np.array(sorted(accepted, key=lambda i: -snr[i])[:a.k_total], dtype=int)
+                    if log_all and everything:
+                        log_all.write(f"toy_sifter beamset={beam_set_id} fpga=[{ev0.chunk_fpga_start}:{ev0.chunk_fpga_end}] "
+                                      f"n_all={len(everything)}\n" + "\n".join(sifter_line(evc, i) for i in everything) + "\n")
+                        log_all.flush()                      # if the grouper is killed with SIGKILL, what was written stays
             else:
                 evc, accepted, previous = None, np.zeros(0, int), EMPTY
 
             clock.mark("group")
+            if tracker is not None:
+                tracker.add(ichunk, track_record(ichunk, ev0, v0_max, cand_arrays))
+                n_sent = emit_track(ichunk - 1)
+                clock.mark("send")
+                total = clock.end(ichunk, n_cand, n_sent)
+                atomic_print(f"grouper_v2: ichunk={ichunk}, v0={len(ev0)}, track(ichunk-1)={n_sent}, peaks={n_peaks}, "
+                             f"t={1e3 * total:.0f} ms")
+                continue
             if len(accepted):
                 ev1 = FrbSifterEvents(
                     beam_ids=np.asarray(evc.beam_ids)[accepted], fpga_timestamps=np.asarray(evc.fpga_timestamps)[accepted],
@@ -463,23 +559,14 @@ def run(grouper, sifter, a):
                 save(pending, ichunk - 1)
             pending = None
             if len(accepted) and not a.no_windows:
-                patches = []
-                for i in accepted:
-                    tk = tokens[int(ht[i])]
-                    ndm, nt = tk.shape[1], tk.shape[2]
-                    p = cp.zeros((2 * PATCH, 2 * PATCH), dtype=cp.uint32)
-                    a0, a1 = max(0, hd[i] - PATCH), min(ndm, hd[i] + PATCH)
-                    b0, b1 = max(0, hi[i] - PATCH), min(nt, hi[i] + PATCH)
-                    p[a0 - (hd[i] - PATCH):a1 - (hd[i] - PATCH), b0 - (hi[i] - PATCH):b1 - (hi[i] - PATCH)] = \
-                        tk[hb[i], a0:a1, b0:b1]
-                    patches.append(p)
+                patches = cut_patches(accepted, ht, hb, hd, hi)
                 pending = {
                     "beam": np.asarray(evc.beam_ids)[accepted], "fpga_timestamp": np.asarray(evc.fpga_timestamps)[accepted],
                     "dm": np.asarray(evc.dms)[accepted], "snr": snr[accepted], "width_ms": np.asarray(evc.widths_ms)[accepted],
                     "tree": ht[accepted].astype(np.int32), "ibeam": hb[accepted], "idm": hd[accepted], "itime": hi[accepted],
                     "ichunk": np.full(len(accepted), ichunk, dtype=np.int64),
                     "steady": np.full(len(accepted), ichunk >= grouper.full_steady_ichunk),
-                    "tok": cp.asnumpy(cp.stack(patches)),
+                    "tok": patches,
                 }
             clock.mark("patches")
             total = clock.end(ichunk, n_cand, len(accepted))
@@ -488,6 +575,11 @@ def run(grouper, sifter, a):
     finally:
         if ring is not None and pending is not None:
             save(pending, ichunk)
+        if tracker is not None and ring is not None and ichunk >= 0:
+            try:
+                emit_track(ichunk)                    # the last chunk, without the map of the next one
+            except Exception as e:                    # the sifter may already be gone at shutdown
+                atomic_print(f"grouper_v2: last chunk not sent ({e})")
         log_v0.close()
         if log_all:
             log_all.close()
@@ -504,6 +596,12 @@ def main():
     ap.add_argument("-t", "--threshold", type=float, default=5.0, help="minimum S/N of an event sent to the sifter")
     ap.add_argument("--cell-threshold", type=float, default=5.0, help="minimum S/N of a peak cell")
     ap.add_argument("--tol-t", type=float, default=0.1, help="t_top tolerance (s) to join candidates of the same burst")
+    ap.add_argument("--group-mode", choices=("v2", "track"), default="v2",
+                    help="v2: join by t_top (--tol-t) and send each chunk at once; track: join by dispersion trajectory "
+                         "and send each chunk when the next one is done (group_track.py)")
+    ap.add_argument("--track-tol", type=float, default=0.05, help="track mode: extra tolerance (s) between trajectories")
+    ap.add_argument("--track-eps", type=float, default=0.05,
+                    help="track mode: the narrowest candidate with S/N >= (1 - eps) * max represents the burst")
     ap.add_argument("--max-cand", type=int, default=32, help="candidates per beam and chunk that are decoded")
     ap.add_argument("--cap-per-beam", type=int, default=1024,
                     help="peaks per beam and chunk that fit in the kernel list (the rest are counted and reported)")
@@ -532,6 +630,8 @@ def main():
     ap.add_argument("--sifter-timeout", type=float, default=10.0,
                     help="deadline (s) of each send to the sifter; pirate's is 1 s, too short when the sifter is busy")
     a = ap.parse_args()
+    if a.group_mode == "track" and a.coincidence:
+        ap.error("--coincidence is only implemented for --group-mode v2")
 
     from pirate_frb.rpc import FrbGrouper, FrbSifterClient
     from pirate_frb.utils import atomic_print
