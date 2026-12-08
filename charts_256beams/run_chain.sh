@@ -120,6 +120,8 @@ sleep 3
 start server "$PIRATE" run server "$OUT/server_256b.yml" "$OUT/$(basename "$DD")"
 wait_for "$OUT/server.log" "server(s) started" 900 || exit 1
 log "server ready"
+# when each chunk is fully received and fully processed (splits transport / pirate / grouper in stage_times.py)
+start ring_timing "$PYPIR" "$HERE/tools/ring_timing.py" --pirate 127.0.0.1:6000 --nbeams 256 --out "$OUT"
 
 if [ "$MODE" = "local" ]; then
     log "test emitter starting (256 beams: 1 beam with .fil files, 255 with noise; data in $CHARTS_SET_DIR)"
